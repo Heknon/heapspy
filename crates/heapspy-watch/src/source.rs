@@ -184,7 +184,7 @@ impl Tracer {
                     Some((p, d)) if p == page && off + 8 <= d.len() => {
                         out.push(u64::from_le_bytes(d[off..off + 8].try_into().unwrap()));
                     }
-                    _ => out.push(self.read_u64(a).ok()?),
+                    _ => out.push(heapspy_reader::MemorySourceExt::read_u64(self, a).ok()?),
                 }
             }
             Some(out)
