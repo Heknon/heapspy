@@ -714,6 +714,23 @@ fn compare(
         .iter()
         .filter(|a| g.nodes[g.map[*a] as usize].size != f.nodes[f.map[*a] as usize].size)
         .count();
+    // In-degrees are bookkeeping of the incremental graph (they decide
+    // what is dropped as unreachable and what hangs off the root in the
+    // dominator tree): compare them too.
+    let mut indeg_diff = 0u64;
+    let mut indeg_sample: Vec<serde_json::Value> = Vec::new();
+    for a in &common {
+        let (gn, fnode) = (&g.nodes[g.map[a] as usize], &f.nodes[f.map[a] as usize]);
+        if gn.indeg != fnode.indeg {
+            indeg_diff += 1;
+            if indeg_sample.len() < 12 {
+                indeg_sample.push(
+                    json!({"type": g.type_name(gn.type_id), "incremental": gn.indeg,
+                    "fresh": fnode.indeg, "tracked": gn.tracked, "leafy": gn.leafy}),
+                );
+            }
+        }
+    }
     let (gd, fd): (DomResult, DomResult) = (dom::compute(g), dom::compute(f));
     let (gt, ft) = (dom::top_holders(g, &gd, 20), dom::top_holders(f, &fd, 20));
     let fset: FastMap<u64, u64> = ft.iter().map(|h| (h.addr, h.retained)).collect();
@@ -782,6 +799,8 @@ fn compare(
         "edges_only_incremental_between_common": e_only_inc,
         "edges_only_fresh_between_common": e_only_fresh,
         "common_objects_size_differs": size_diff,
+        "common_objects_indegree_differs": indeg_diff,
+        "indegree_sample": indeg_sample,
         "top20_overlap": overlap,
         "top20_max_relative_retained_diff": max_rel,
         "top_incremental": gt.iter().take(10).collect::<Vec<_>>(),
