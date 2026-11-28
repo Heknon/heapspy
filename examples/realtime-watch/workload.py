@@ -17,6 +17,7 @@ import argparse
 import json
 import os
 import random
+import sys
 import time
 
 
@@ -80,6 +81,8 @@ def main():
     ap.add_argument("--ready-file", default=None)
     ap.add_argument("--burst-every", type=float, default=0)
     ap.add_argument("--burst-size", type=int, default=50000)
+    ap.add_argument("--reftrace", choices=["noop", "count", "ring"], default=None,
+                    help="install a CPython 3.13 PyRefTracer (reftrace/), to measure its cost")
     ap.add_argument("--uffd-wp", action="store_true",
                     help="register the heap for write tracking (uffd_agent.py)")
     args = ap.parse_args()
@@ -96,6 +99,12 @@ def main():
         with open(args.ready_file, "w") as f:
             f.write(f"{os.getpid()} {n} {rss_mb():.0f}\n")
 
+    rt = None
+    if args.reftrace:
+        sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "reftrace"))
+        import reftrace as rt
+
+        rt.start(args.reftrace)
     rate = open(args.rate_file, "a", buffering=1)
     payloads = [
         json.dumps({"sid": rng.randrange(args.hot), "rid": rng.randrange(n), "v": i})
@@ -133,7 +142,11 @@ def main():
             msgs += 1
         now = time.monotonic()
         if now >= next_tick:
-            rate.write(f"{time.time():.3f} {msgs}\n")
+            if rt is not None:
+                c, d, _ = rt.counts()
+                rate.write(f"{time.time():.3f} {msgs} {c} {d}\n")
+            else:
+                rate.write(f"{time.time():.3f} {msgs}\n")
             msgs = 0
             for j in range(args.leak_per_s):
                 LEAK.append({"t": now, "j": j, "blob": "leak" * 8})

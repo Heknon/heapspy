@@ -17,6 +17,7 @@ use heapspy_reader::cpython::{ParsedObject, Session};
 use heapspy_reader::{MemorySource, MemorySourceExt};
 use heapspy_snapshot::{ObjectFlags, RootKind, TypeId};
 
+use crate::pool::{Done, Item, Pool};
 use crate::source::{Tracer, PAGE};
 
 pub const NONE: u32 = u32::MAX;
@@ -150,6 +151,8 @@ pub struct PatchStats {
     /// number of readers of one page.
     pub reader_pages: u64,
     pub max_readers: u64,
+    /// Objects parsed on worker threads this round.
+    pub parallel_parses: u64,
     pub phase_ms: PhaseMs,
 }
 
@@ -196,6 +199,8 @@ pub struct Graph {
     lists: FastMap<u32, ListState>,
     /// `(ob_item, allocated)` offsets of `PyListObject`, when known.
     pub list_offsets: Option<(u64, u64)>,
+    /// Type object address -> this graph's type id (the main session's).
+    type_ids: FastMap<u64, TypeId>,
     /// Type objects of int and float seen so far: (type id, leaf kind).
     leaf_types: FastMap<u64, (TypeId, u8)>,
     /// `(long_tag, long_digits)` offsets of `PyLongObject`, when known.
@@ -352,6 +357,25 @@ fn log_sig(log: &[(u64, u32)]) -> u32 {
     (hash_words(&w) as u32).max(1)
 }
 
+/// A parse's footprint: its read log's signature and the byte ranges it
+/// depends on, page by page (see [`footprint_ranges`]). `sig` 0: none.
+#[derive(Clone, Debug, Default)]
+pub struct Footprint {
+    pub sig: u32,
+    pub ranges: Vec<Range>,
+}
+
+/// The footprint of a parse of the object at `addr` that made the reads in
+/// `log` and found edges to `targets`.
+pub fn footprint_of(addr: u64, log: &[(u64, u32)], targets: &[u64]) -> Footprint {
+    let mut ranges = Vec::new();
+    footprint_ranges(addr, log, targets, &mut ranges);
+    Footprint {
+        sig: log_sig(log),
+        ranges,
+    }
+}
+
 /// Up to two byte ranges of one page.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Range {
@@ -429,6 +453,7 @@ impl Graph {
         let slot = (self.nodes.len() - 1) as u32;
         self.map.insert(p.addr, slot);
         self.live += 1;
+        self.type_ids.entry(type_addr).or_insert(p.type_id);
         if !self.leaf_types.contains_key(&type_addr) {
             let kind = match self.type_names.get(&p.type_id.0).map(|s| s.as_str()) {
                 Some("int") if self.long_offsets.is_some() => Some(1),
@@ -460,6 +485,16 @@ impl Graph {
         footprint_ranges(addr, log, targets, ranges);
         self.set_footprint(slot, ranges);
         self.nodes[slot as usize].fp_sig = sig;
+    }
+
+    /// [`Graph::record_footprint`] with the ranges already computed (on a
+    /// worker).
+    fn record_fp(&mut self, slot: u32, fp: &Footprint) {
+        if fp.sig == 0 || self.nodes[slot as usize].fp_sig == fp.sig {
+            return;
+        }
+        self.set_footprint(slot, &fp.ranges);
+        self.nodes[slot as usize].fp_sig = fp.sig;
     }
 
     fn set_footprint(&mut self, slot: u32, ranges: &[Range]) {
@@ -498,52 +533,122 @@ impl Graph {
 
     /// One full walk: every GC-tracked object, everything they and the roots
     /// reach.
-    pub fn full_walk(sess: &mut Session<'_, '_>, src: &Tracer) -> Graph {
+    pub fn full_walk(sess: &mut Session<'_, '_>, src: &Tracer, pool: Option<&Pool>) -> Graph {
         let mut g = Graph::default();
+        let t0 = std::time::Instant::now();
         let (tracked, _complete) = sess.gc_tracked();
+        if let Some(pool) = pool {
+            pool.set_tracked(&tracked);
+        }
+        let t_lists = ms(t0);
+        let t0 = std::time::Instant::now();
         for &a in &tracked {
             let _ = sess.note_namespace(a);
         }
+        let t_ns = ms(t0);
         let roots = sess.roots().unwrap_or_default();
-        let mut queue: Vec<(u64, bool)> = tracked.iter().map(|&a| (a, true)).collect();
-        queue.extend(roots.iter().map(|r| (r.0, false)));
+        let (mut t_parse, mut t_apply) = (0.0, 0.0);
         let mut parsed: Vec<(u32, Vec<u64>)> = Vec::new();
         let mut seen: FastSet<u64> = tracked.iter().copied().collect();
-        let mut pages: Vec<Range> = Vec::new();
-        let mut i = 0;
-        while i < queue.len() {
-            let (a, is_tracked) = queue[i];
-            i += 1;
-            if !is_tracked && !seen.insert(a) {
-                continue;
+        // Waves: the GC lists first, then what they and the roots reach
+        // that nothing parsed yet, and so on. Each wave is parsed on the
+        // workers when there are any; the graph is built here.
+        let mut wave: Vec<(u64, bool)> = tracked.iter().map(|&a| (a, true)).collect();
+        for r in &roots {
+            if seen.insert(r.0) {
+                wave.push((r.0, false));
             }
-            src.start_log();
-            let r = sess.parse(a, is_tracked);
-            let log = src.take_log();
-            let Ok(Some(p)) = r else { continue };
-            let type_addr = src.read_ptr(a + 8).unwrap_or(0);
-            let gc = sess.is_gc_type(type_addr).unwrap_or(false);
-            let slot = g.alloc(&p, type_addr, is_tracked, gc);
-            if torn(&p) {
-                g.nodes[slot as usize].size = 0;
-                g.retry.push(slot);
-            } else {
-                g.record_footprint(slot, &log, &p.edges, &mut pages);
-            }
-            for &t in &p.edges {
-                if !seen.contains(&t) {
-                    queue.push((t, false));
-                }
-            }
-            parsed.push((slot, p.edges));
         }
+        while !wave.is_empty() {
+            let mut next: Vec<(u64, bool)> = Vec::new();
+            // In chunks: a whole wave of results (with edges and read logs)
+            // held at once is gigabytes on a large heap.
+            for wave in wave.chunks(CHUNK) {
+                let t0 = std::time::Instant::now();
+                let results: Vec<Done> = match pool {
+                    Some(pool) if wave.len() >= PAR_MIN => {
+                        let items: Vec<Item> = wave
+                            .iter()
+                            .map(|&(a, t)| Item {
+                                addr: a,
+                                tracked: Some(t),
+                                check: false,
+                            })
+                            .collect();
+                        pool.run(&items)
+                    }
+                    _ => wave
+                        .iter()
+                        .map(|&(a, t)| {
+                            src.start_log();
+                            let r = sess.parse(a, t);
+                            let log = src.take_log();
+                            let type_addr = src.read_ptr(a + 8).unwrap_or(0);
+                            let parsed = r.ok().flatten();
+                            let fp = parsed
+                                .as_ref()
+                                .map(|p| footprint_of(a, &log, &p.edges))
+                                .unwrap_or_default();
+                            Done {
+                                addr: a,
+                                gc: sess.is_gc_type(type_addr).unwrap_or(false),
+                                tracked: t,
+                                type_addr,
+                                parsed,
+                                type_name: String::new(),
+                                fp,
+                            }
+                        })
+                        .collect(),
+                };
+                t_parse += ms(t0);
+                let t0 = std::time::Instant::now();
+                for d in results {
+                    let Some(mut p) = d.parsed else { continue };
+                    p.type_id = g.main_type(sess, d.type_addr, p.type_id);
+                    let slot = g.alloc(&p, d.type_addr, d.tracked, d.gc);
+                    if torn(&p) {
+                        g.nodes[slot as usize].size = 0;
+                        g.retry.push(slot);
+                    } else {
+                        g.record_fp(slot, &d.fp);
+                    }
+                    for &t in &p.edges {
+                        if seen.insert(t) {
+                            next.push((t, false));
+                        }
+                    }
+                    parsed.push((slot, p.edges));
+                }
+                t_apply += ms(t0);
+            }
+            wave = next;
+        }
+        let t0 = std::time::Instant::now();
         for (slot, edges) in parsed {
             g.set_edges(slot, &edges, &mut PatchStats::default());
         }
         g.set_roots(roots);
         g.refresh_type_names(sess);
         sess.end_round();
+        eprintln!(
+            "full walk phases: gc lists {t_lists:.0} ms, namespaces {t_ns:.0} ms, \
+             parse {t_parse:.0} ms, graph {t_apply:.0} ms, edges {:.0} ms",
+            ms(t0)
+        );
         g
+    }
+
+    /// This graph's type id for the type at `type_addr`: known, or learned
+    /// from the main session (a worker's ids mean nothing here). `own` is
+    /// the id when it already comes from the main session.
+    fn main_type(&mut self, sess: &mut Session<'_, '_>, type_addr: u64, own: TypeId) -> TypeId {
+        if let Some(&id) = self.type_ids.get(&type_addr) {
+            return id;
+        }
+        let id = sess.type_id(type_addr).unwrap_or(own);
+        self.type_ids.insert(type_addr, id);
+        id
     }
 
     /// Point `slot` at `targets` (addresses; unknown ones are dropped),
@@ -981,6 +1086,7 @@ impl Graph {
     /// One incremental round. `dirty_pages` are page numbers whose content
     /// may have changed; `given` holds some of them already read and masked
     /// (and known changed); `forced` are slots to re-read regardless.
+    #[allow(clippy::too_many_arguments)]
     pub fn patch(
         &mut self,
         sess: &mut Session<'_, '_>,
@@ -989,6 +1095,7 @@ impl Graph {
         given: &FastMap<u64, Vec<u64>>,
         forced: &[u32],
         act: &mut Activity,
+        pool: Option<&Pool>,
     ) -> PatchStats {
         self.round += 1;
         let round = self.round;
@@ -1031,18 +1138,21 @@ impl Graph {
         }
         st.candidates = cands.len() as u64;
 
-        // 2. Re-read them. Freed ones go; the rest are parsed again.
+        // 2. Re-read them. Freed ones go; the rest are parsed again: header
+        // checks and the list path here, walker parses below (on the
+        // workers when there are enough), then the graph is patched here.
         let mut reparsed: Vec<(u32, Vec<u64>)> = Vec::new();
         let mut list_deltas: Vec<ListDelta> = Vec::new();
         let mut pages: Vec<Range> = Vec::new();
         let mut queue: Vec<(u64, u32)> = Vec::new();
         let mut seen: FastSet<u64> = FastSet::default();
         tm.filter += ms(t);
+        let t = std::time::Instant::now();
+        let mut jobs: Vec<(u32, bool)> = Vec::new();
         for s in cands {
-            let t = std::time::Instant::now();
-            let (addr, type_addr, was_tracked, size) = {
+            let (addr, type_addr, size) = {
                 let n = &self.nodes[s as usize];
-                (n.addr, n.type_addr, n.tracked, n.size)
+                (n.addr, n.type_addr, n.size)
             };
             if !still_live(src, addr, type_addr) {
                 st.freed += 1;
@@ -1059,15 +1169,12 @@ impl Graph {
                     self.nodes[s as usize].size = sz;
                 }
                 st.leaf_checks += 1;
-                tm.live += ms(t);
                 continue;
             }
             // The node knows its type is GC-aware (still_live checked the
             // type is unchanged): only "tracked now?" needs reading.
             let gc = self.nodes[s as usize].gc;
             let tracked = gc && src.read_ptr(addr - 16).is_ok_and(|n| n != 0);
-            tm.live += ms(t);
-            let t = std::time::Instant::now();
             if self.type_name(self.nodes[s as usize].type_id) == "list" {
                 if let Some(d) = self.list_delta(src, s) {
                     st.lists_incremental += 1;
@@ -1081,73 +1188,115 @@ impl Graph {
                         }
                     }
                     list_deltas.push(d);
-                    tm.lists += ms(t);
                     continue;
                 }
                 self.lists.remove(&s);
             }
-            src.start_log();
-            let r = sess.parse(addr, tracked);
-            let log = src.take_log();
+            jobs.push((s, tracked));
+        }
+        tm.live += ms(t);
+        for jobs in jobs.chunks(CHUNK) {
+            let t = std::time::Instant::now();
+            let results: Vec<(Option<ParsedObject>, Footprint)> = match pool {
+                Some(pool) if jobs.len() >= PAR_MIN => {
+                    let items: Vec<Item> = jobs
+                        .iter()
+                        .map(|&(s, tr)| Item {
+                            addr: self.nodes[s as usize].addr,
+                            tracked: Some(tr),
+                            check: false,
+                        })
+                        .collect();
+                    st.parallel_parses += items.len() as u64;
+                    pool.run(&items)
+                        .into_iter()
+                        .zip(jobs)
+                        .map(|(d, &(s, _))| {
+                            let n = &self.nodes[s as usize];
+                            // Same object only if the type is still the same
+                            // (the block may have been reused since the check).
+                            let p = d
+                                .parsed
+                                .filter(|_| d.type_addr == n.type_addr)
+                                .map(|mut p| {
+                                    p.type_id = n.type_id;
+                                    p
+                                });
+                            (p, d.fp)
+                        })
+                        .collect()
+                }
+                _ => jobs
+                    .iter()
+                    .map(|&(s, tracked)| {
+                        src.start_log();
+                        let addr = self.nodes[s as usize].addr;
+                        let r = sess.parse(addr, tracked);
+                        let log = src.take_log();
+                        let p = r.ok().flatten();
+                        let fp = p
+                            .as_ref()
+                            .map(|p| footprint_of(addr, &log, &p.edges))
+                            .unwrap_or_default();
+                        (p, fp)
+                    })
+                    .collect(),
+            };
             tm.parse += ms(t);
             let t = std::time::Instant::now();
-            if self.debug && !matches!(r, Ok(Some(_))) {
-                eprintln!(
-                    "drop existing {addr:#x} {} tracked={tracked}: parse gave nothing",
-                    self.type_name(self.nodes[s as usize].type_id)
-                );
-            }
-            let Ok(Some(p)) = r else {
-                st.freed += 1;
-                st.freed_bytes += size;
-                act.freed.push((s, size));
-                self.remove(s);
-                continue;
-            };
-            // A partial parse is retried twice, then taken as a dump would
-            // take it (with what could be read); a size no object can have
-            // is never taken.
-            let partial_only = p.shallow_size <= TORN_SIZE;
-            let tries = self.torn_tries.entry(s).or_insert(0);
-            *tries += 1;
-            let accept = partial_only && *tries > 2;
-            if !torn(&p) || accept {
-                self.torn_tries.remove(&s);
-            }
-            if torn(&p) && !accept {
-                if self.debug && st.torn < 5 {
+            for (&(s, tracked), (r, fp)) in jobs.iter().zip(results) {
+                let (addr, was_tracked, size) = {
+                    let n = &self.nodes[s as usize];
+                    (n.addr, n.tracked, n.size)
+                };
+                if self.debug && r.is_none() {
                     eprintln!(
-                        "torn existing {addr:#x} {} size {} flags {:#x} edges {}",
-                        self.type_name(p.type_id),
-                        p.shallow_size,
-                        p.flags.0,
-                        p.edges.len()
+                        "drop existing {addr:#x} {} tracked={tracked}: parse gave nothing",
+                        self.type_name(self.nodes[s as usize].type_id)
                     );
                 }
-                // Keep what we had; look again next round.
-                st.torn += 1;
-                self.retry.push(s);
-                continue;
-            }
-            st.reparsed += 1;
-            act.reparsed.push(s);
-            {
-                let n = &mut self.nodes[s as usize];
-                n.size = p.shallow_size;
-                n.tracked = tracked;
-                n.gc = gc || n.gc;
-                n.type_id = p.type_id;
-            }
-            if was_tracked && !tracked && self.nodes[s as usize].indeg == 0 {
-                self.pending.push(s);
-            }
-            self.record_footprint(s, &log, &p.edges, &mut pages);
-            for &t in &p.edges {
-                if !self.map.contains_key(&t) && seen.insert(t) {
-                    queue.push((t, s));
+                let Some(p) = r else {
+                    st.freed += 1;
+                    st.freed_bytes += size;
+                    act.freed.push((s, size));
+                    self.remove(s);
+                    continue;
+                };
+                // A partial parse is retried twice, then taken as a dump would
+                // take it (with what could be read); a size no object can have
+                // is never taken.
+                let partial_only = p.shallow_size <= TORN_SIZE;
+                let tries = self.torn_tries.entry(s).or_insert(0);
+                *tries += 1;
+                let accept = partial_only && *tries > 2;
+                if !torn(&p) || accept {
+                    self.torn_tries.remove(&s);
                 }
+                if torn(&p) && !accept {
+                    // Keep what we had; look again next round.
+                    st.torn += 1;
+                    self.retry.push(s);
+                    continue;
+                }
+                st.reparsed += 1;
+                act.reparsed.push(s);
+                {
+                    let n = &mut self.nodes[s as usize];
+                    n.size = p.shallow_size;
+                    n.tracked = tracked;
+                    n.type_id = p.type_id;
+                }
+                if was_tracked && !tracked && self.nodes[s as usize].indeg == 0 {
+                    self.pending.push(s);
+                }
+                self.record_fp(s, &fp);
+                for &t in &p.edges {
+                    if !self.map.contains_key(&t) && seen.insert(t) {
+                        queue.push((t, s));
+                    }
+                }
+                reparsed.push((s, p.edges));
             }
-            reparsed.push((s, p.edges));
             tm.footprint += ms(t);
         }
 
@@ -1163,115 +1312,53 @@ impl Graph {
         tm.roots += ms(t);
         let t = std::time::Instant::now();
         // 4. New objects: anything a re-read object or a root points at that
-        // the graph does not have, and what those point at in turn.
+        // the graph does not have, and what those point at in turn, in
+        // waves (parsed on the workers when a wave is big enough).
         let mut added: Vec<(u32, Vec<u64>)> = Vec::new();
         let mut i = 0;
         while i < queue.len() {
-            let (a, from) = queue[i];
-            i += 1;
-            // New ints and floats (a counter bumped, a score replaced) need
-            // no walker: a live header of a known leaf type is enough.
-            if let Ok(t) = src.read_ptr(a + 8).map(|t| if off("LEAF") { 0 } else { t }) {
-                if let Some(&(tid, kind)) = self.leaf_types.get(&t) {
-                    if still_live(src, a, t) {
-                        let size = self.leaf_size(src, a, kind).unwrap_or(24);
-                        let p = ParsedObject {
-                            addr: a,
-                            type_id: tid,
-                            shallow_size: size,
-                            flags: ObjectFlags::NONE,
-                            refcount: None,
-                            edges: Vec::new(),
-                        };
-                        let slot = self.alloc(&p, t, false, false);
-                        self.nodes[slot as usize].stamp = round;
-                        st.added += 1;
-                        st.added_bytes += size;
-                        act.added.push((slot, from));
-                        self.record_footprint(slot, &[(a, 32)], &[], &mut pages);
-                        added.push((slot, Vec::new()));
-                        continue;
-                    }
+            let wave: Vec<(u64, u32)> = queue[i..].to_vec();
+            i = queue.len();
+            let mut todo: Vec<(u64, u32)> = Vec::new();
+            for (a, from) in wave {
+                if !self.leaf_new(src, a, from, round, &mut st, act, &mut pages, &mut added) {
+                    todo.push((a, from));
                 }
             }
-            let _ = sess.note_namespace(a);
-            let (gc, tracked) = gc_state(sess, src, a);
-            src.start_log();
-            let r = sess.parse_checked(a, tracked, true);
-            let log = src.take_log();
-            // An edge read while its container changed can point anywhere:
-            // the object must look live, with a type that looks like one.
-            let parsed = r.ok().flatten();
-            let why = if parsed.is_none() { "no parse" } else { "" };
-            let r = parsed.filter(|p| {
-                let ta = src.read_ptr(a + 8).unwrap_or(0);
-                still_live(src, a, ta) && {
-                    if !self.type_names.contains_key(&p.type_id.0) {
-                        self.refresh_type_names(sess);
-                    }
-                    sane_type_name(self.type_name(p.type_id))
-                }
-            });
-            let Some(p) = r else {
-                st.not_objects += 1;
-                if self.debug && from != NONE {
-                    let ft = self
-                        .type_name(self.nodes[from as usize].type_id)
-                        .to_string();
-                    eprintln!(
-                        "reject new {a:#x} ({}) tracked={tracked} from {ft}",
-                        if why.is_empty() {
-                            "not live / bad type"
-                        } else {
-                            why
+            for todo in todo.chunks(CHUNK) {
+                let parsed: Vec<Done> = match pool {
+                    Some(pool) if todo.len() >= PAR_MIN => {
+                        let items: Vec<Item> = todo
+                            .iter()
+                            .map(|&(a, _)| Item {
+                                addr: a,
+                                tracked: None,
+                                check: true,
+                            })
+                            .collect();
+                        st.parallel_parses += items.len() as u64;
+                        let mut out = pool.run(&items);
+                        for d in out.iter_mut() {
+                            if let Some(p) = d.parsed.as_mut() {
+                                p.type_id = self.main_type(sess, d.type_addr, p.type_id);
+                            }
+                            if !sane_type_name(&d.type_name) {
+                                d.parsed = None;
+                            }
                         }
+                        out
+                    }
+                    _ => todo
+                        .iter()
+                        .map(|&(a, _)| self.parse_new(sess, src, a))
+                        .collect(),
+                };
+                for (&(a, from), d) in todo.iter().zip(parsed) {
+                    self.apply_new(
+                        a, from, d, round, &mut st, act, &mut queue, &mut seen, &mut added,
                     );
                 }
-                if self.failed.len() > 1 << 20 {
-                    self.failed.clear();
-                }
-                let n = self.failed.entry(a).or_insert(0);
-                *n += 1;
-                if *n <= 2 && from != NONE {
-                    self.retry.push(from);
-                }
-                continue;
-            };
-            if torn(&p) {
-                if std::env::var_os("HEAPSPY_WATCH_DEBUG").is_some() {
-                    eprintln!(
-                        "torn new {:#x} size {} flags {:#x} from {}",
-                        a,
-                        p.shallow_size,
-                        p.flags.0,
-                        if from == NONE {
-                            0
-                        } else {
-                            self.nodes[from as usize].addr
-                        }
-                    );
-                }
-                // Not added; the referrer is read again next round and
-                // finds it then.
-                st.torn += 1;
-                if from != NONE {
-                    self.retry.push(from);
-                }
-                continue;
             }
-            let type_addr = src.read_ptr(a + 8).unwrap_or(0);
-            let slot = self.alloc(&p, type_addr, tracked, gc);
-            self.nodes[slot as usize].stamp = round;
-            st.added += 1;
-            st.added_bytes += p.shallow_size;
-            act.added.push((slot, from));
-            self.record_footprint(slot, &log, &p.edges, &mut pages);
-            for &t in &p.edges {
-                if !self.map.contains_key(&t) && seen.insert(t) {
-                    queue.push((t, slot));
-                }
-            }
-            added.push((slot, p.edges));
         }
 
         tm.new_objects += ms(t);
@@ -1311,6 +1398,142 @@ impl Graph {
         tm.sweep += ms(t);
         st.phase_ms = tm;
         st
+    }
+
+    /// A new int or float (a counter bumped, a score replaced) needs no
+    /// walker: a live header of a known leaf type is enough. True if `a`
+    /// was handled here.
+    #[allow(clippy::too_many_arguments)]
+    fn leaf_new(
+        &mut self,
+        src: &Tracer,
+        a: u64,
+        from: u32,
+        round: u32,
+        st: &mut PatchStats,
+        act: &mut Activity,
+        pages: &mut Vec<Range>,
+        added: &mut Vec<(u32, Vec<u64>)>,
+    ) -> bool {
+        if off("LEAF") {
+            return false;
+        }
+        let Ok(t) = src.read_ptr(a + 8) else {
+            return false;
+        };
+        let Some(&(tid, kind)) = self.leaf_types.get(&t) else {
+            return false;
+        };
+        if !still_live(src, a, t) {
+            return false;
+        }
+        let size = self.leaf_size(src, a, kind).unwrap_or(24);
+        let p = ParsedObject {
+            addr: a,
+            type_id: tid,
+            shallow_size: size,
+            flags: ObjectFlags::NONE,
+            refcount: None,
+            edges: Vec::new(),
+        };
+        let slot = self.alloc(&p, t, false, false);
+        self.nodes[slot as usize].stamp = round;
+        st.added += 1;
+        st.added_bytes += size;
+        act.added.push((slot, from));
+        self.record_footprint(slot, &[(a, 32)], &[], pages);
+        added.push((slot, Vec::new()));
+        true
+    }
+
+    /// Parse a new object on this thread: what a worker does, with this
+    /// session (its type ids are this graph's).
+    fn parse_new(&mut self, sess: &mut Session<'_, '_>, src: &Tracer, a: u64) -> Done {
+        let _ = sess.note_namespace(a);
+        let (gc, tracked) = gc_state(sess, src, a);
+        src.start_log();
+        let r = sess.parse_checked(a, tracked, true);
+        let log = src.take_log();
+        let type_addr = src.read_ptr(a + 8).unwrap_or(0);
+        // An edge read while its container changed can point anywhere: the
+        // object must look live, with a type that looks like one.
+        let parsed = r.ok().flatten().filter(|p| {
+            still_live(src, a, type_addr) && {
+                if !self.type_names.contains_key(&p.type_id.0) {
+                    self.refresh_type_names(sess);
+                }
+                sane_type_name(self.type_name(p.type_id))
+            }
+        });
+        let fp = parsed
+            .as_ref()
+            .map(|p| footprint_of(a, &log, &p.edges))
+            .unwrap_or_default();
+        Done {
+            addr: a,
+            gc,
+            tracked,
+            type_addr,
+            parsed,
+            type_name: String::new(),
+            fp,
+        }
+    }
+
+    /// Add a parsed new object to the graph (or note why not).
+    #[allow(clippy::too_many_arguments)]
+    fn apply_new(
+        &mut self,
+        a: u64,
+        from: u32,
+        d: Done,
+        round: u32,
+        st: &mut PatchStats,
+        act: &mut Activity,
+        queue: &mut Vec<(u64, u32)>,
+        seen: &mut FastSet<u64>,
+        added: &mut Vec<(u32, Vec<u64>)>,
+    ) {
+        debug_assert_eq!(d.addr, a, "results out of order");
+        let Some(p) = d.parsed else {
+            st.not_objects += 1;
+            if self.debug && from != NONE {
+                let ft = self
+                    .type_name(self.nodes[from as usize].type_id)
+                    .to_string();
+                eprintln!("reject new {a:#x} tracked={} from {ft}", d.tracked);
+            }
+            if self.failed.len() > 1 << 20 {
+                self.failed.clear();
+            }
+            let n = self.failed.entry(a).or_insert(0);
+            *n += 1;
+            if *n <= 2 && from != NONE {
+                self.retry.push(from);
+            }
+            return;
+        };
+        if torn(&p) {
+            // Not added; the referrer is read again next round and finds it
+            // then.
+            st.torn += 1;
+            if from != NONE {
+                self.retry.push(from);
+            }
+            return;
+        }
+        let slot = self.alloc(&p, d.type_addr, d.tracked, d.gc);
+        self.nodes[slot as usize].stamp = round;
+        st.added += 1;
+        st.added_bytes += p.shallow_size;
+        act.added.push((slot, from));
+        self.record_fp(slot, &d.fp);
+        for &t in &p.edges {
+            if !self.map.contains_key(&t) && seen.insert(t) {
+                queue.push((t, slot));
+            }
+        }
+        added.push((slot, p.edges));
     }
 
     /// Drop untracked, unrooted objects nothing points at any more, and
@@ -1407,6 +1630,13 @@ fn off(name: &str) -> bool {
         .split(',')
         .any(|x| x == name)
 }
+
+/// Below this many objects a batch is parsed on the graph's own thread:
+/// handing it to workers costs more than it saves.
+const PAR_MIN: usize = 512;
+
+/// Objects parsed per batch before the results are applied.
+const CHUNK: usize = 1 << 16;
 
 /// Hash of a run of words: four independent lanes, so the multiplies do
 /// not wait on each other (one serial chain was most of a page scan).

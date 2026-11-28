@@ -5,6 +5,7 @@
 
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use heapspy_reader::source::linux_live::LiveProcess;
@@ -15,18 +16,25 @@ use heapspy_reader::{
 pub const PAGE: u64 = 4096;
 /// Largest single read sent to the target.
 pub const MAX_READ: usize = 256 << 20;
-/// Pages kept before the cache is cleared (256 MiB).
-const MAX_PAGES: usize = 65536;
+/// Pages kept before a cache is cleared (128 MiB per thread).
+const MAX_PAGES: usize = 32768;
+/// Pages kept from one bulk fetch for all threads (512 MiB).
+const SHARED_MAX_PAGES: usize = 131072;
 
-// The watch loop reads from one thread; keeping the page cache and the
-// read log thread-local takes two lock round trips off every field read
-// (they were 15% of the watcher's samples). A second Tracer in the same
-// thread would share them; there is only one.
+// The page cache and the read log are per thread (no lock round trips on
+// every field read: they were 15% of the watcher's samples); pages fetched
+// in bulk are shared read-only through `Tracer::shared`. A second Tracer
+// in the same thread would share them; there is only one.
 /// The generation it was filled in, and the pages (`None`: unreadable).
 type PageCache = (u64, crate::graph::FastMap<u64, Option<Box<[u8]>>>);
 
+/// Pages fetched in bulk this round, shared read-only by every thread.
+type Shared = Arc<crate::graph::FastMap<u64, Box<[u8]>>>;
+
 thread_local! {
     static CACHE: RefCell<PageCache> = RefCell::new((u64::MAX, Default::default()));
+    /// This thread's handle on the shared pages and the version it is.
+    static SHARED: RefCell<(u64, Shared)> = RefCell::new((u64::MAX, Default::default()));
     static LOG: RefCell<Option<Vec<(u64, u32)>>> = const { RefCell::new(None) };
 }
 
@@ -41,6 +49,10 @@ pub struct Tracer {
     pub nanos: AtomicU64,
     /// Reads refused for being larger than [`MAX_READ`].
     pub refused: AtomicU64,
+    /// Pages of the last bulk fetch, for every thread (workers included),
+    /// and its version (0: none this generation).
+    shared: Mutex<Shared>,
+    shared_ver: AtomicU64,
 }
 
 impl Tracer {
@@ -52,12 +64,17 @@ impl Tracer {
             calls: AtomicU64::new(0),
             nanos: AtomicU64::new(0),
             refused: AtomicU64::new(0),
+            shared: Mutex::new(Default::default()),
+            shared_ver: AtomicU64::new(0),
         })
     }
 
     /// Forget every cached page: the target has run since they were read.
     pub fn invalidate(&self) {
         self.generation.fetch_add(1, Ordering::Relaxed);
+        // The shared pages are from before: unpublish them.
+        *self.shared.lock().unwrap() = Default::default();
+        self.shared_ver.fetch_add(1, Ordering::Release);
     }
 
     pub fn start_log(&self) {
@@ -77,15 +94,8 @@ impl Tracer {
     /// source batches up to 1024 ranges per `process_vm_readv`), so the
     /// reads that follow are served from memory.
     pub fn prefetch(&self, pages: &[u64]) {
-        let gen = self.generation.load(Ordering::Relaxed);
-        let want: Vec<u64> = CACHE.with(|c| {
-            let c = c.borrow();
-            pages
-                .iter()
-                .map(|p| p * PAGE)
-                .filter(|a| c.0 != gen || !c.1.contains_key(a))
-                .collect()
-        });
+        let mut map: crate::graph::FastMap<u64, Box<[u8]>> = Default::default();
+        let want: Vec<u64> = pages.iter().map(|p| p * PAGE).collect();
         for chunk in want.chunks(4096) {
             let mut buf = vec![0u8; chunk.len() * PAGE as usize];
             let t = Instant::now();
@@ -95,22 +105,45 @@ impl Tracer {
             self.calls
                 .fetch_add(chunk.len().div_ceil(1024) as u64, Ordering::Relaxed);
             self.bytes.fetch_add(buf.len() as u64, Ordering::Relaxed);
-            CACHE.with(|c| {
-                let mut c = c.borrow_mut();
-                if c.0 != gen {
-                    c.0 = gen;
-                    c.1.clear();
+            for ((&a, data), ok) in chunk.iter().zip(buf.chunks_exact(PAGE as usize)).zip(ok) {
+                if map.len() >= SHARED_MAX_PAGES {
+                    break;
                 }
-                for ((&a, data), ok) in chunk.iter().zip(buf.chunks_exact(PAGE as usize)).zip(ok) {
-                    if c.1.len() >= MAX_PAGES {
-                        break;
-                    }
-                    if ok {
-                        c.1.insert(a, Some(data.to_vec().into_boxed_slice()));
-                    }
+                if ok {
+                    map.insert(a, data.to_vec().into_boxed_slice());
                 }
-            });
+            }
         }
+        // Published for every thread until the next invalidate.
+        *self.shared.lock().unwrap() = Arc::new(map);
+        self.shared_ver.fetch_add(1, Ordering::Release);
+    }
+
+    /// Copy from the shared bulk-fetched pages, if `addr..addr+len` is in
+    /// one of them.
+    fn read_shared(&self, addr: u64, buf: &mut [u8]) -> bool {
+        let ver = self.shared_ver.load(Ordering::Acquire);
+        SHARED.with(|sh| {
+            let mut sh = sh.borrow_mut();
+            if sh.0 != ver {
+                *sh = (ver, self.shared.lock().unwrap().clone());
+            }
+            if sh.1.is_empty() {
+                return false;
+            }
+            let page = addr & !(PAGE - 1);
+            let off = (addr - page) as usize;
+            if off + buf.len() > PAGE as usize {
+                return false;
+            }
+            match sh.1.get(&page) {
+                Some(d) => {
+                    buf.copy_from_slice(&d[off..off + buf.len()]);
+                    true
+                }
+                None => false,
+            }
+        })
     }
 
     /// A read that goes to the target, counted and timed. Reads larger
@@ -137,6 +170,9 @@ impl Tracer {
         let Some(end) = addr.checked_add(buf.len() as u64) else {
             return false;
         };
+        if self.read_shared(addr, buf) {
+            return true;
+        }
         let gen = self.generation.load(Ordering::Relaxed);
         CACHE.with(|c| {
             let mut c = c.borrow_mut();

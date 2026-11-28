@@ -31,7 +31,7 @@ def rates(path, t0, t1):
     out = []
     with open(path) as f:
         for line in f:
-            t, n = line.split()
+            t, n = line.split()[:2]
             # A line at t counts the second before t.
             if t0 <= float(t) - 1.0 and float(t) <= t1:
                 out.append(int(n))
@@ -76,6 +76,7 @@ def main():
     ap.add_argument("--uffd-wp", action="store_true")
     ap.add_argument("--no-mask", action="store_true")
     ap.add_argument("--watch-args", default="", help="extra heapspy-watch arguments")
+    ap.add_argument("--hs-cpus", default="1", help="CPUs for heapspy with --pin (e.g. 1-3)")
     ap.add_argument("--interval", type=float, default=1.0)
     ap.add_argument("--duration", type=float, default=30)
     ap.add_argument("--detect", default="pagehash")
@@ -87,7 +88,7 @@ def main():
     ap.add_argument("--frames")
     ap.add_argument("--out", required=True)
     ap.add_argument("--pin", action="store_true",
-                    help="run the workload on CPU 0 and heapspy on CPU 1 (taskset)")
+                    help="run the workload on CPU 0 and heapspy on the others (taskset)")
     ap.add_argument("--python", default=sys.executable)
     ap.add_argument("--bin", default=os.path.join(ROOT, "target", "release"))
     a = ap.parse_args()
@@ -96,7 +97,7 @@ def main():
     rate_file = os.path.join(tmp, "rate.log")
     ready = os.path.join(tmp, "ready")
     pin_wl = ["taskset", "-c", "0"] if a.pin else []
-    pin_hs = ["taskset", "-c", "1"] if a.pin else []
+    pin_hs = ["taskset", "-c", a.hs_cpus] if a.pin else []
     wl = subprocess.Popen(
         pin_wl + [a.python, os.path.join(HERE, "workload.py"), "--heap-mb", str(a.heap_mb),
          "--shape", a.shape, "--rate-file", rate_file, "--ready-file", ready,

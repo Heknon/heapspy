@@ -380,6 +380,13 @@ impl Session<'_, '_> {
         self.w.dict_key_for(dict, value)
     }
 
+    /// This session's id for the type object at `type_addr` (reading and
+    /// registering the type if it is new). Ids differ between sessions;
+    /// this maps another session's results by type address.
+    pub fn type_id(&mut self, type_addr: u64) -> Result<TypeId> {
+        self.w.type_id_of(type_addr)
+    }
+
     /// Whether objects of the type at `type_addr` are GC-aware.
     pub fn is_gc_type(&mut self, type_addr: u64) -> Result<bool> {
         self.w.is_gc_type(type_addr)

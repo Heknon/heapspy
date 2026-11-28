@@ -2721,6 +2721,10 @@ impl Walker<'_> {
         self.read_str(k, MAX_NAME).map(|(s, _)| s)
     }
 
+    pub(super) fn type_id_of(&mut self, t: u64) -> Result<TypeId> {
+        Ok(self.type_info(t)?.id)
+    }
+
     pub(super) fn is_gc_type(&mut self, t: u64) -> Result<bool> {
         Ok(self.type_info(t)?.has_gc())
     }

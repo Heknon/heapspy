@@ -81,6 +81,10 @@ struct Args {
     /// not exact in one verification run of three.
     #[arg(long, value_enum, default_value_t = Toggle::Auto)]
     slice_filter: Toggle,
+    /// Threads that parse objects next to this one (default: cores - 2,
+    /// at most 8; 0 parses everything on this thread).
+    #[arg(long)]
+    workers: Option<usize>,
     /// Summary JSON written at the end.
     #[arg(long)]
     summary: Option<PathBuf>,
@@ -178,9 +182,34 @@ pub fn main() -> Result<()> {
         None => None,
     };
 
-    cpython::session(&src, &rt, &opts, |sess| {
-        run(&a, &src, &rt, &opts, sess, &mut det, &mut log, &mut frames)
+    let workers = match a.workers {
+        Some(n) => n,
+        // One core stays with the target, one with this thread.
+        None => std::thread::available_parallelism()
+            .map(|n| n.get().saturating_sub(2))
+            .unwrap_or(0)
+            .min(8),
+    };
+    std::thread::scope(|sc| -> Result<()> {
+        let pool = (workers > 0).then(|| crate::pool::Pool::new(sc, workers, &src, &rt, &opts));
+        if workers > 0 {
+            eprintln!("{workers} parse workers");
+        }
+        cpython::session(&src, &rt, &opts, |sess| {
+            run(
+                &a,
+                &src,
+                &rt,
+                &opts,
+                sess,
+                &mut det,
+                &mut log,
+                &mut frames,
+                pool.as_ref(),
+            )
             .map_err(|e| heapspy_reader::Error::Unsupported(format!("{e:#}")))
+        })?;
+        Ok(())
     })?;
     Ok(())
 }
@@ -195,6 +224,7 @@ fn run(
     det: &mut Detector,
     log: &mut Option<BufWriter<File>>,
     frames: &mut Option<BufWriter<File>>,
+    pool: Option<&crate::pool::Pool>,
 ) -> Result<()> {
     let start_cpu = rusage().0;
     // Baseline for the detector before the walk, so what changes during
@@ -205,7 +235,7 @@ fn run(
     src.invalidate();
     let b0 = src.bytes.load(Ordering::Relaxed);
     let t0 = Instant::now();
-    let mut g = Graph::full_walk(sess, src);
+    let mut g = Graph::full_walk(sess, src, pool);
     g.mask = !a.no_mask;
     g.slice_filter = match a.slice_filter {
         Toggle::On => true,
@@ -316,7 +346,7 @@ fn run(
         }
         let late = Instant::now().saturating_duration_since(next);
         next += interval;
-        let r = round(a, src, sess, det, &mut g)?;
+        let r = round(a, src, sess, det, &mut g, pool)?;
         let mut rec = r.0;
         let act = r.1;
         rec.late_ms = late.as_secs_f64() * 1e3;
@@ -433,7 +463,7 @@ fn run(
     dom_times.push(dom_end_ms);
 
     let verify = if a.verify {
-        Some(verify(a, src, rt, opts, sess, det, &mut g)?)
+        Some(verify(a, src, rt, opts, sess, det, &mut g, pool)?)
     } else {
         None
     };
@@ -468,6 +498,7 @@ fn round(
     sess: &mut Session<'_, '_>,
     det: &mut Detector,
     g: &mut Graph,
+    pool: Option<&crate::pool::Pool>,
 ) -> Result<(Round, Activity)> {
     let t = Instant::now();
     let (b0, c0, r0) = (
@@ -493,7 +524,15 @@ fn round(
     let n1 = src.nanos.load(Ordering::Relaxed);
     let tp = Instant::now();
     let mut act = Activity::default();
-    let st = g.patch(sess, src, &ch.dirty_pages, &ch.given, &forced, &mut act);
+    let st = g.patch(
+        sess,
+        src,
+        &ch.dirty_pages,
+        &ch.given,
+        &forced,
+        &mut act,
+        pool,
+    );
     let patch_ms = tp.elapsed().as_secs_f64() * 1e3;
     let reads_ms = (src.nanos.load(Ordering::Relaxed) - n1) as f64 / 1e6;
     Ok((
@@ -565,6 +604,7 @@ fn summarize(rounds: &[Round]) -> serde_json::Value {
 
 /// Stop the target, bring the incremental graph up to date, take a fresh
 /// full walk and compare the two. Resumes the target before returning.
+#[allow(clippy::too_many_arguments)]
 fn verify(
     a: &Args,
     src: &Tracer,
@@ -573,15 +613,16 @@ fn verify(
     sess: &mut Session<'_, '_>,
     det: &mut Detector,
     g: &mut Graph,
+    pool: Option<&crate::pool::Pool>,
 ) -> Result<serde_json::Value> {
     stop(a.pid, libc::SIGSTOP)?;
     let res = (|| -> Result<serde_json::Value> {
-        let (r, _) = round(a, src, sess, det, g)?;
+        let (r, _) = round(a, src, sess, det, g, pool)?;
         let before_sweep = g.live;
         let swept = g.sweep_all();
         src.invalidate();
         let t = Instant::now();
-        let f = cpython::session(src, rt, opts, |s2| Ok(Graph::full_walk(s2, src)))?;
+        let f = cpython::session(src, rt, opts, |s2| Ok(Graph::full_walk(s2, src, pool)))?;
         let fresh_s = t.elapsed().as_secs_f64();
         let mut v = compare(g, &f, before_sweep, swept, fresh_s, r.ms.round_ms);
         // What the objects only the incremental graph has look like now.
