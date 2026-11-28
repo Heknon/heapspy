@@ -1865,7 +1865,7 @@ impl Graph {
         // workers when there are enough), then the graph is patched here.
         let mut reparsed: Vec<(u32, Vec<u64>)> = Vec::new();
         // Fast re-reads: only the edges that moved, by position.
-        let mut moved: Vec<(u32, Vec<(u16, u64, u32)>)> = Vec::new();
+        let mut moved: Vec<(u32, MovedEdges)> = Vec::new();
         let mut list_deltas: Vec<ListDelta> = Vec::new();
         let mut queue: Vec<(u64, u32)> = Vec::new();
         let mut seen: FastSet<u64> = FastSet::default();
@@ -2486,11 +2486,14 @@ fn prefetch<T>(p: *const T) {
     let _ = p;
 }
 
+/// (position in edge order, new value, slot found for it or NONE).
+type MovedEdges = Vec<(u16, u64, u32)>;
+
 /// What a fast re-read found of an object's edge words.
 enum Moved {
     /// Positions (in edge order) whose pointer changed, the new value,
     /// and the slot it was found at (NONE: not in the graph then).
-    Some(Vec<(u16, u64, u32)>),
+    Some(MovedEdges),
     /// Every target, when positions cannot be trusted.
     All(Vec<u64>),
 }
