@@ -158,21 +158,56 @@ impl Tracer {
         })
     }
 
+    /// Run `f` on this round's bulk-fetched pages. `f` must not read
+    /// through this source (the handle is borrowed while it runs).
+    fn with_shared<R>(&self, f: impl FnOnce(&crate::graph::FastMap<u64, Box<[u8]>>) -> R) -> R {
+        let ver = self.shared_ver.load(Ordering::Acquire);
+        SHARED.with(|sh| {
+            {
+                let mut sh = sh.borrow_mut();
+                if sh.0 != ver {
+                    *sh = (ver, self.shared.lock().unwrap().clone());
+                }
+            }
+            f(&sh.borrow().1)
+        })
+    }
+
+    /// `N` consecutive words at `addr`: straight from a bulk-fetched page
+    /// when they are in one (one lookup, no copy through the read path),
+    /// else an ordinary read.
+    pub fn peek<const N: usize>(&self, addr: u64) -> Option<[u64; N]> {
+        let page = addr & !(PAGE - 1);
+        let off = (addr - page) as usize;
+        let hit = self.with_shared(|m| {
+            let d = m.get(&page)?;
+            let b = d.get(off..off + 8 * N)?;
+            let mut out = [0u64; N];
+            for (o, c) in out.iter_mut().zip(b.chunks_exact(8)) {
+                *o = u64::from_le_bytes(c.try_into().unwrap());
+            }
+            Some(out)
+        });
+        if hit.is_some() {
+            return hit;
+        }
+        let mut b = [0u8; 64];
+        let b = &mut b[..8 * N];
+        MemorySource::read(self, addr, b).ok()?;
+        let mut out = [0u64; N];
+        for (o, c) in out.iter_mut().zip(b.chunks_exact(8)) {
+            *o = u64::from_le_bytes(c.try_into().unwrap());
+        }
+        Some(out)
+    }
+
     /// The words at `addrs` (8-aligned), `None` if one cannot be read.
     /// One lookup per run of addresses in the same bulk-fetched page;
     /// anything else goes through the ordinary cached read.
     pub fn read_words(&self, addrs: &[u64]) -> Option<Vec<u64>> {
-        let ver = self.shared_ver.load(Ordering::Acquire);
-        // A handle of its own: the fallback read below borrows SHARED again.
-        let map: Shared = SHARED.with(|sh| {
-            let mut sh = sh.borrow_mut();
-            if sh.0 != ver {
-                *sh = (ver, self.shared.lock().unwrap().clone());
-            }
-            sh.1.clone()
-        });
-        {
-            let mut out = Vec::with_capacity(addrs.len());
+        let mut out = Vec::with_capacity(addrs.len());
+        let mut missed = false;
+        self.with_shared(|map| {
             let mut last: Option<(u64, &[u8])> = None;
             for &a in addrs {
                 let page = a & !(PAGE - 1);
@@ -184,11 +219,21 @@ impl Tracer {
                     Some((p, d)) if p == page && off + 8 <= d.len() => {
                         out.push(u64::from_le_bytes(d[off..off + 8].try_into().unwrap()));
                     }
-                    _ => out.push(heapspy_reader::MemorySourceExt::read_u64(self, a).ok()?),
+                    _ => {
+                        missed = true;
+                        out.push(0);
+                    }
                 }
             }
-            Some(out)
+        });
+        if missed {
+            // Rare: a page outside the bulk fetch. Read them all the
+            // ordinary way.
+            for (o, &a) in out.iter_mut().zip(addrs) {
+                *o = heapspy_reader::MemorySourceExt::read_u64(self, a).ok()?;
+            }
         }
+        Some(out)
     }
 
     /// A read that goes to the target, counted and timed. Reads larger

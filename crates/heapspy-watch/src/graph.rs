@@ -529,6 +529,15 @@ pub fn still_live(src: &dyn MemorySource, addr: u64, type_addr: u64) -> bool {
     immortal || (refcnt != 0 && refcnt >> 32 == 0)
 }
 
+/// [`still_live`] through the round's bulk-fetched pages.
+fn live_at(src: &Tracer, addr: u64, type_addr: u64) -> bool {
+    let Some([refcnt, t]) = src.peek::<2>(addr) else {
+        return false;
+    };
+    let immortal = (refcnt as u32 as i32) < 0;
+    t == type_addr && (immortal || (refcnt != 0 && refcnt >> 32 == 0))
+}
+
 /// Whether the object at `addr` is on a GC list now: its type is GC-aware
 /// and `_gc_next` in the header in front of it is set.
 fn gc_state(sess: &mut Session<'_, '_>, src: &dyn MemorySource, addr: u64) -> (bool, bool) {
@@ -1135,7 +1144,7 @@ impl Graph {
             return Probe::Known;
         }
         // Same type, and the same size (int) or length and kind (str, bytes)?
-        if !still_live(src, t, n.type_addr) {
+        if !live_at(src, t, n.type_addr) {
             return Probe::Stale(x);
         }
         let token = match (n.leafy, self.str_offsets) {
@@ -1188,18 +1197,24 @@ impl Graph {
     /// state now). Only reads.
     fn check(&self, src: &Tracer, s: u32, fast: bool) -> Check {
         let n = &self.nodes[s as usize];
-        if !still_live(src, n.addr, n.type_addr) {
+        if !live_at(src, n.addr, n.type_addr) {
             return Check::Freed;
         }
         // Immutable leaves (int, float): a live header of the same type
         // is all the graph needs; a counter replaced in place by a new
         // int at the same address is still "an int here, no edges".
-        if let Some(kind) = self.leaf_kind(s).filter(|_| !off("LEAF")) {
-            return Check::Leaf(self.leaf_size(src, n.addr, kind));
+        // (Unwatched leaves only get here when forced or retried.)
+        if matches!(n.leafy, 1 | 2) {
+            return Check::Leaf(self.leaf_size(src, n.addr, n.leafy));
+        }
+        if n.leafy == 0 && n.edges.is_empty() {
+            if let Some(kind) = self.leaf_kind(s).filter(|_| !off("LEAF")) {
+                return Check::Leaf(self.leaf_size(src, n.addr, kind));
+            }
         }
         // The node knows its type is GC-aware (still_live checked the
         // type is unchanged): only "tracked now?" needs reading.
-        let tracked = n.gc && src.read_ptr(n.addr - 16).is_ok_and(|x| x != 0);
+        let tracked = n.gc && src.peek::<1>(n.addr - 16).is_some_and(|x| x[0] != 0);
         // Only edge words changed: read them, no walker. A null word means
         // the walker would drop that edge, so it parses instead.
         if let Some(ew) = n

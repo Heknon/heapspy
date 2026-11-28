@@ -48,10 +48,12 @@ struct Args {
     /// at the end).
     #[arg(long, default_value_t = 0)]
     dominators_every: u32,
-    /// Always solve dominators from scratch (by default the tree is
-    /// updated from the last one when little changed).
+    /// Update the dominator tree from the last one when little changed
+    /// (see `incdom`) in place of a full solve. Exact, but only faster
+    /// on heaps with deep ownership: on a flat one (a million records
+    /// under one dict) the reduced graph is still a third of the heap.
     #[arg(long)]
-    full_dominators: bool,
+    incremental_dominators: bool,
     /// One JSON line per round.
     #[arg(long)]
     log: Option<PathBuf>,
@@ -386,7 +388,7 @@ fn run(
         let due = a.dominators_every > 0 && g.round % a.dominators_every == 0 && job.is_none();
         // Few changes since the tree in hand: update it in place of a
         // full solve (see `incdom`).
-        let touched = g.dom_touched().filter(|_| due && !a.full_dominators);
+        let touched = g.dom_touched().filter(|_| due && a.incremental_dominators);
         if let Some(touched) = touched {
             let t = Instant::now();
             let (res, st) = dom::update(&g, &d, touched);
@@ -486,13 +488,14 @@ fn run(
         f.flush()?;
     }
 
+    // The tree in hand must be the one the touched slots are relative to.
     if let Some(j) = job.take() {
-        let _ = j.join();
+        d = j.join().expect("dominator thread").0;
     }
     // One last update of the tree in hand, checked against a full solve.
     let inc_check = g
         .dom_touched()
-        .filter(|_| !a.full_dominators)
+        .filter(|_| a.incremental_dominators)
         .map(|touched| {
             let t = Instant::now();
             let (res, st) = dom::update(&g, &d, touched);
