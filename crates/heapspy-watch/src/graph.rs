@@ -76,6 +76,9 @@ pub struct PatchStats {
     pub edges_added: u64,
     pub edges_removed: u64,
     pub not_objects: u64,
+    /// Dirty pages whose masked content did not change (only reference
+    /// counts or GC links were written): nothing in them was re-read.
+    pub refcount_only_pages: u64,
     /// Reads that looked torn and were kept for the next round.
     pub torn: u64,
 }
@@ -111,6 +114,11 @@ pub struct Graph {
     /// read again next round (the target may have been half-built), twice
     /// at most.
     failed: FastMap<u64, u8>,
+    /// Hash of each page as last read, with reference counts and GC links
+    /// of the objects in it masked out (see [`Graph::masked_hash`]).
+    page_hash: FastMap<u64, u64>,
+    /// Filter dirty pages through `page_hash` (on by default).
+    pub mask: bool,
 }
 
 /// A type name a real type has: printable, not empty, not all digits.
@@ -363,6 +371,65 @@ impl Graph {
         self.live -= 1;
     }
 
+    /// Hash of `page` (its bytes in `data`) with every word the graph does
+    /// not depend on masked: the reference count of each object in the
+    /// page, and the GC header in front of each GC object, of which only
+    /// "tracked or not" is kept. CPython writes reference counts even when
+    /// it only reads an object, and a collection rewrites the GC links of
+    /// every object it visits; neither changes an edge.
+    fn masked_hash(&self, page: u64, data: &[u8]) -> u64 {
+        let base = page * PAGE;
+        let mut words: Vec<u64> = data
+            .chunks_exact(8)
+            .map(|c| u64::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        if let Some(v) = self.footprint.get(&page) {
+            for &s in v {
+                let n = &self.nodes[s as usize];
+                if !n.live {
+                    continue;
+                }
+                let mut put = |a: u64, f: &dyn Fn(u64) -> u64| {
+                    if a >= base && a < base + PAGE {
+                        let i = ((a - base) / 8) as usize;
+                        words[i] = f(words[i]);
+                    }
+                };
+                put(n.addr, &|_| 0);
+                if n.gc {
+                    put(n.addr.wrapping_sub(16), &|w| (w != 0) as u64);
+                    put(n.addr.wrapping_sub(8), &|_| 0);
+                }
+            }
+        }
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        for w in words {
+            h = (h ^ w).wrapping_mul(0x0000_0100_0000_01b3).rotate_left(31);
+        }
+        h
+    }
+
+    /// The dirty pages whose masked content changed since they were last
+    /// read (or that were never read, or cannot be read now).
+    fn filter_dirty(&mut self, src: &Tracer, dirty: &[u64], st: &mut PatchStats) -> Vec<u64> {
+        let mut out = Vec::with_capacity(dirty.len());
+        let mut buf = vec![0u8; PAGE as usize];
+        for &p in dirty {
+            if heapspy_reader::MemorySource::read(src, p * PAGE, &mut buf).is_err() {
+                self.page_hash.remove(&p);
+                out.push(p);
+                continue;
+            }
+            let h = self.masked_hash(p, &buf);
+            if self.page_hash.insert(p, h) == Some(h) {
+                st.refcount_only_pages += 1;
+            } else {
+                out.push(p);
+            }
+        }
+        out
+    }
+
     /// One incremental round. `dirty_pages` are page numbers whose content
     /// may have changed; `forced` are slots to re-read regardless.
     pub fn patch(
@@ -376,6 +443,13 @@ impl Graph {
         self.round += 1;
         let round = self.round;
         let mut st = PatchStats::default();
+        let filtered;
+        let dirty_pages = if self.mask {
+            filtered = self.filter_dirty(src, dirty_pages, &mut st);
+            &filtered[..]
+        } else {
+            dirty_pages
+        };
         // 1. Candidates: objects whose footprint has a dirty page.
         let mut cands: Vec<u32> = Vec::new();
         let push = |g: &mut Graph, s: u32, c: &mut Vec<u32>| {

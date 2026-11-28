@@ -55,6 +55,10 @@ struct Args {
     /// At the end: stop the target, catch up, compare with a fresh full walk.
     #[arg(long)]
     verify: bool,
+    /// Do not filter dirty pages by their content with reference counts
+    /// and GC links masked (re-read every object on a written page).
+    #[arg(long)]
+    no_mask: bool,
     /// Summary JSON written at the end.
     #[arg(long)]
     summary: Option<PathBuf>,
@@ -180,6 +184,7 @@ fn run(
     let b0 = src.bytes.load(Ordering::Relaxed);
     let t0 = Instant::now();
     let mut g = Graph::full_walk(sess, src);
+    g.mask = !a.no_mask;
     let walk = t0.elapsed();
     let walk_bytes = src.bytes.load(Ordering::Relaxed) - b0;
     let t0 = Instant::now();
@@ -337,7 +342,7 @@ fn run(
     let _ = d;
 
     let summary = json!({
-        "pid": a.pid, "detect": a.detect, "interval_s": a.interval,
+        "pid": a.pid, "detect": a.detect, "interval_s": a.interval, "mask": !a.no_mask,
         "full_walk": full,
         "refused_reads_total": src.refused.load(Ordering::Relaxed),
         "rounds": rounds.len(),
@@ -436,6 +441,8 @@ fn summarize(rounds: &[Round]) -> serde_json::Value {
         "heap_pages": stat(&|r| r.detect.heap_pages as f64),
         "pools_changed": stat(&|r| r.detect.pools_changed as f64),
         "reparsed": stat(&|r| r.patch.reparsed as f64),
+        "refcount_only_pages": stat(&|r| r.patch.refcount_only_pages as f64),
+        "candidates": stat(&|r| r.patch.candidates as f64),
         "added": stat(&|r| r.patch.added as f64),
         "freed": stat(&|r| r.patch.freed as f64),
         "bytes_read_mb": stat(&|r| r.bytes_read as f64 / 1048576.0),

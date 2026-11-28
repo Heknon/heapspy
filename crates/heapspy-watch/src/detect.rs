@@ -7,6 +7,12 @@
 //!   of it with the last round's. Exact about content (a page written back
 //!   to the same bytes, such as a refcount taken and dropped, is not seen),
 //!   at the price of reading the whole heap every round.
+//! - `uffdwp`: userfaultfd asynchronous write-protect (Linux 6.7+). Code in
+//!   the target registers its heap once (`examples/realtime-watch/
+//!   uffd_agent.py`); each round the watcher reads which pages were written
+//!   and write-protects them again, atomically, with the `PAGEMAP_SCAN` ioctl
+//!   on `/proc/<pid>/pagemap`. The Linux counterpart of Windows'
+//!   `GetWriteWatch`, and available where soft-dirty is not.
 //! - `pooldiff`: diff pymalloc pool headers (blocks in use, free-list head,
 //!   next unused offset) to find pools with allocation activity, and re-read
 //!   every container in the graph each round.
@@ -24,6 +30,7 @@ use crate::source::{Tracer, PAGE};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum, serde::Serialize)]
 pub enum Detect {
     Softdirty,
+    Uffdwp,
     Pagehash,
     Pooldiff,
 }
@@ -97,7 +104,59 @@ pub struct DetectStats {
     pub dirty_pages: u64,
     pub pools: u64,
     pub pools_changed: u64,
+    /// Pages in mappings the target has not registered (uffdwp), taken as
+    /// changed.
+    pub untracked_pages: u64,
     pub ms: f64,
+}
+
+const PAGEMAP_SCAN: libc::c_ulong = 0xC060_6610;
+const PM_SCAN_WP_MATCHING: u64 = 1 << 0;
+const PM_SCAN_CHECK_WPASYNC: u64 = 1 << 1;
+const PAGE_IS_WRITTEN: u64 = 1 << 1;
+
+/// Pages written in `start..end` since the last call, write-protecting them
+/// again. Fails if part of the range is not registered for async WP.
+fn written_pages(f: &File, start: u64, end: u64, out: &mut Vec<u64>) -> Result<()> {
+    use std::os::fd::AsRawFd;
+    const MAX: usize = 4096;
+    let mut vec = vec![0u64; 3 * MAX];
+    let mut from = start;
+    while from < end {
+        let mut arg: [u64; 12] = [
+            96,
+            PM_SCAN_WP_MATCHING | PM_SCAN_CHECK_WPASYNC,
+            from,
+            end,
+            0,
+            vec.as_mut_ptr() as u64,
+            MAX as u64,
+            0,
+            0,
+            PAGE_IS_WRITTEN,
+            0,
+            PAGE_IS_WRITTEN,
+        ];
+        // SAFETY: `arg` is a `struct pm_scan_arg` and `vec` holds `MAX`
+        // `struct page_region`s, both alive for the call.
+        let n = unsafe { libc::ioctl(f.as_raw_fd(), PAGEMAP_SCAN, arg.as_mut_ptr()) };
+        if n < 0 {
+            bail!("PAGEMAP_SCAN: {}", std::io::Error::last_os_error());
+        }
+        for r in vec[..3 * n as usize].chunks_exact(3) {
+            let mut p = r[0];
+            while p < r[1] {
+                out.push(p / PAGE);
+                p += PAGE;
+            }
+        }
+        let walk_end = arg[4];
+        if (n as usize) < MAX || walk_end <= from {
+            break;
+        }
+        from = walk_end;
+    }
+    Ok(())
 }
 
 pub struct Detector {
@@ -192,7 +251,7 @@ impl Detector {
                 }
                 self.clear_refs()?;
             }
-            Detect::Pagehash => {
+            Detect::Pagehash | Detect::Uffdwp => {
                 self.changes(src, rt_src)?;
             }
             Detect::Pooldiff => {
@@ -215,8 +274,32 @@ impl Detector {
         if !self.ranges.is_empty() && self.kind != Detect::Pagehash {
             removed_pages(&self.ranges, &ranges, &mut dirty_pages);
         }
-        self.ranges = ranges;
+        let old_ranges = std::mem::replace(&mut self.ranges, ranges.clone());
         match self.kind {
+            Detect::Uffdwp => {
+                let (present, _) = self.scan_pagemap()?;
+                st.heap_pages = present;
+                // Memory mapped since last round may have been written before
+                // the target registered it: all of it counts as changed.
+                if !old_ranges.is_empty() {
+                    removed_pages(&ranges, &old_ranges, &mut dirty_pages);
+                }
+                for &(s, e) in &ranges {
+                    let before = dirty_pages.len();
+                    if written_pages(&self.pagemap, s, e, &mut dirty_pages).is_err() {
+                        // Not registered (yet): everything may have changed.
+                        dirty_pages.truncate(before);
+                        let mut p = s;
+                        while p < e {
+                            dirty_pages.push(p / PAGE);
+                            p += PAGE;
+                        }
+                        st.untracked_pages += (e - s) / PAGE;
+                    }
+                }
+                dirty_pages.sort_unstable();
+                dirty_pages.dedup();
+            }
             Detect::Softdirty => {
                 let (present, dirty) = self.scan_pagemap()?;
                 self.clear_refs()?;

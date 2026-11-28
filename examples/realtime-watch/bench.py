@@ -73,6 +73,8 @@ def main():
     ap.add_argument("--shape", default="cold")
     ap.add_argument("--leak-per-s", type=int, default=50)
     ap.add_argument("--burst-every", type=float, default=0)
+    ap.add_argument("--uffd-wp", action="store_true")
+    ap.add_argument("--no-mask", action="store_true")
     ap.add_argument("--interval", type=float, default=1.0)
     ap.add_argument("--duration", type=float, default=30)
     ap.add_argument("--detect", default="pagehash")
@@ -97,7 +99,8 @@ def main():
     wl = subprocess.Popen(
         pin_wl + [a.python, os.path.join(HERE, "workload.py"), "--heap-mb", str(a.heap_mb),
          "--shape", a.shape, "--rate-file", rate_file, "--ready-file", ready,
-         "--leak-per-s", str(a.leak_per_s), "--burst-every", str(a.burst_every)],
+         "--leak-per-s", str(a.leak_per_s), "--burst-every", str(a.burst_every)]
+        + (["--uffd-wp"] if a.uffd_wp else []),
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     res = {"args": vars(a)}
     try:
@@ -135,6 +138,8 @@ def main():
                "--log", log, "--summary", summary]
         if a.verify:
             cmd.append("--verify")
+        if a.no_mask:
+            cmd.append("--no-mask")
         if a.frames:
             cmd += ["--frames", a.frames]
         if a.frame_min_share is not None:

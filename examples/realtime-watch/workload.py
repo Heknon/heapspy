@@ -80,12 +80,18 @@ def main():
     ap.add_argument("--ready-file", default=None)
     ap.add_argument("--burst-every", type=float, default=0)
     ap.add_argument("--burst-size", type=int, default=50000)
+    ap.add_argument("--uffd-wp", action="store_true",
+                    help="register the heap for write tracking (uffd_agent.py)")
     args = ap.parse_args()
 
     rng = random.Random(1)
     n = build_cache(args.heap_mb, rng)
     for s in range(args.hot):
         SESSIONS[s] = Session(s)
+    if args.uffd_wp:
+        import uffd_agent
+
+        uffd_agent.start()
     if args.ready_file:
         with open(args.ready_file, "w") as f:
             f.write(f"{os.getpid()} {n} {rss_mb():.0f}\n")
