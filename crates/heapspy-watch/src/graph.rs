@@ -67,6 +67,11 @@ pub struct Node {
     /// Hash of its edge targets at the last parse when all were resolved
     /// (0 otherwise): an unchanged object skips edge patching untouched.
     pub edge_sig: u32,
+    /// Address of the word each edge was read from, in edge order, when
+    /// every edge is a plain field of memory in its footprint (see
+    /// [`edge_words`]). With these, a re-read whose other bytes ("shape")
+    /// did not change just reads these words again: no walker parse.
+    pub ewords: Option<Box<[u64]>>,
 }
 
 /// One object's entry in a page's footprint: which bytes of the page its
@@ -76,6 +81,9 @@ pub struct Fp {
     pub slot: u32,
     /// 0: not examined yet.
     slice: u32,
+    /// Hash of the same bytes with the object's edge words zeroed: when it
+    /// stays the same, only edge words changed (0: not known).
+    shape: u32,
     /// Byte ranges of the page the parse depends on (the second is empty
     /// when one covers it all).
     lo: u16,
@@ -119,6 +127,8 @@ fn ms(t: std::time::Instant) -> f64 {
 #[derive(Clone, Copy, Debug, Default, serde::Serialize)]
 pub struct PatchStats {
     pub candidates: u64,
+    /// Re-reads that only had to read edge words again (shape unchanged).
+    pub fast: u64,
     pub reparsed: u64,
     pub changed: u64,
     pub added: u64,
@@ -363,16 +373,88 @@ fn log_sig(log: &[(u64, u32)]) -> u32 {
 pub struct Footprint {
     pub sig: u32,
     pub ranges: Vec<Range>,
+    /// See [`Node::ewords`].
+    pub ewords: Option<Box<[u64]>>,
+}
+
+/// Objects with more edges than this always take the walker: their edge
+/// word lists would cost more memory than the parse saves.
+const FAST_MAX_EDGES: usize = 256;
+
+/// The word each of `targets` was read from, inside the footprint
+/// `ranges`, in edge order; `None` when some target is not a word there
+/// (an edge the walker derived, or memory that changed since the parse).
+/// Equal targets take distinct words, lowest address first.
+fn edge_words(src: &dyn MemorySource, ranges: &[Range], targets: &[u64]) -> Option<Box<[u64]>> {
+    if targets.is_empty() {
+        return Some(Box::new([]));
+    }
+    let mut words: Vec<(u64, u64)> = Vec::new();
+    let mut buf = [0u8; PAGE as usize];
+    for r in ranges {
+        let base = r.page * PAGE;
+        for (lo, hi) in [(r.lo, r.hi), (r.lo2, r.hi2)] {
+            if hi <= lo {
+                continue;
+            }
+            let (lo, hi) = word_span(lo, hi);
+            let b = &mut buf[lo * 8..hi * 8];
+            src.read(base + lo as u64 * 8, b).ok()?;
+            for (i, c) in b.chunks_exact(8).enumerate() {
+                let v = u64::from_le_bytes(c.try_into().unwrap());
+                words.push((v, base + (lo + i) as u64 * 8));
+            }
+        }
+    }
+    words.sort_unstable();
+    words.dedup();
+    let mut used = vec![false; words.len()];
+    let mut out = Vec::with_capacity(targets.len());
+    for &t in targets {
+        let mut i = words.partition_point(|w| w.0 < t);
+        while i < words.len() && words[i].0 == t && used[i] {
+            i += 1;
+        }
+        if i == words.len() || words[i].0 != t {
+            return None;
+        }
+        used[i] = true;
+        out.push(words[i].1);
+    }
+    Some(out.into_boxed_slice())
+}
+
+/// Words `[lo, hi)` of a page covering bytes `lo..hi` (as the filter
+/// hashes them).
+fn word_span(lo: u16, hi: u16) -> (usize, usize) {
+    let lo = (lo / 8) as usize;
+    let hi = (hi as usize)
+        .div_ceil(8)
+        .max(lo + 1)
+        .min((PAGE / 8) as usize);
+    (lo, hi)
 }
 
 /// The footprint of a parse of the object at `addr` that made the reads in
 /// `log` and found edges to `targets`.
-pub fn footprint_of(addr: u64, log: &[(u64, u32)], targets: &[u64]) -> Footprint {
+/// `exact`: every edge is a field (see [`ParsedObject::exact`]); only then
+/// are edge words looked for.
+pub fn footprint_of(
+    src: &dyn MemorySource,
+    addr: u64,
+    log: &[(u64, u32)],
+    targets: &[u64],
+    exact: bool,
+) -> Footprint {
     let mut ranges = Vec::new();
     footprint_ranges(addr, log, targets, &mut ranges);
+    let ewords = (exact && targets.len() <= FAST_MAX_EDGES && !off("FAST"))
+        .then(|| edge_words(src, &ranges, targets))
+        .flatten();
     Footprint {
         sig: log_sig(log),
         ranges,
+        ewords,
     }
 }
 
@@ -445,6 +527,7 @@ impl Graph {
             stamp: 0,
             fp_sig: 0,
             edge_sig: 0,
+            ewords: None,
         };
         // Slots are never reused: a referrer not re-read yet may still hold
         // an edge to a freed slot, and reuse would point it at a stranger
@@ -489,7 +572,8 @@ impl Graph {
 
     /// [`Graph::record_footprint`] with the ranges already computed (on a
     /// worker).
-    fn record_fp(&mut self, slot: u32, fp: &Footprint) {
+    fn record_fp(&mut self, slot: u32, fp: &mut Footprint) {
+        self.nodes[slot as usize].ewords = fp.ewords.take();
         if fp.sig == 0 || self.nodes[slot as usize].fp_sig == fp.sig {
             return;
         }
@@ -511,6 +595,7 @@ impl Graph {
             let new = Fp {
                 slot,
                 slice: 0,
+                shape: 0,
                 lo: r.lo,
                 hi: r.hi,
                 lo2: r.lo2,
@@ -587,7 +672,7 @@ impl Graph {
                             let parsed = r.ok().flatten();
                             let fp = parsed
                                 .as_ref()
-                                .map(|p| footprint_of(a, &log, &p.edges))
+                                .map(|p| footprint_of(src, a, &log, &p.edges, p.exact))
                                 .unwrap_or_default();
                             Done {
                                 addr: a,
@@ -603,15 +688,17 @@ impl Graph {
                 };
                 t_parse += ms(t0);
                 let t0 = std::time::Instant::now();
-                for d in results {
-                    let Some(mut p) = d.parsed else { continue };
+                for mut d in results {
+                    let Some(mut p) = d.parsed.take() else {
+                        continue;
+                    };
                     p.type_id = g.main_type(sess, d.type_addr, p.type_id);
                     let slot = g.alloc(&p, d.type_addr, d.tracked, d.gc);
                     if torn(&p) {
                         g.nodes[slot as usize].size = 0;
                         g.retry.push(slot);
                     } else {
-                        g.record_fp(slot, &d.fp);
+                        g.record_fp(slot, &mut d.fp);
                     }
                     for &t in &p.edges {
                         if seen.insert(t) {
@@ -843,7 +930,7 @@ impl Graph {
         st: &mut PatchStats,
         changed: &mut FastSet<u64>,
         threads: usize,
-    ) -> Vec<u32> {
+    ) -> Vec<(u32, bool)> {
         let dbg = std::env::var_os("HEAPSPY_WATCH_DEBUG").is_some();
         let t_all = std::time::Instant::now();
         let fetch: Vec<u64> = dirty
@@ -922,7 +1009,7 @@ impl Graph {
     /// The header checks of a candidate before it is re-read: freed, an
     /// immutable leaf, a list, or an object for the walker (with its GC
     /// state now). Only reads.
-    fn check(&self, src: &Tracer, s: u32) -> Check {
+    fn check(&self, src: &Tracer, s: u32, fast: bool) -> Check {
         let n = &self.nodes[s as usize];
         if !still_live(src, n.addr, n.type_addr) {
             return Check::Freed;
@@ -936,6 +1023,21 @@ impl Graph {
         // The node knows its type is GC-aware (still_live checked the
         // type is unchanged): only "tracked now?" needs reading.
         let tracked = n.gc && src.read_ptr(n.addr - 16).is_ok_and(|x| x != 0);
+        // Only edge words changed: read them, no walker. A null word means
+        // the walker would drop that edge, so it parses instead.
+        if let Some(ew) = n
+            .ewords
+            .as_ref()
+            .filter(|_| fast && !self.lists.contains_key(&s))
+        {
+            let t: Option<Vec<u64>> = ew
+                .iter()
+                .map(|&w| src.read_u64(w).ok().filter(|&v| v != 0))
+                .collect();
+            if let Some(t) = t {
+                return Check::Fast(tracked, t);
+            }
+        }
         if self.type_name(n.type_id) == "list" {
             Check::List(tracked)
         } else {
@@ -1087,6 +1189,7 @@ impl Graph {
             n.edges = ls.slots.iter().copied().filter(|&x| x != NONE).collect();
             // Edges changed outside set_edges: its signature is stale.
             n.edge_sig = 0;
+            n.ewords = None;
         }
         // The array may have grown into new pages.
         let addr = self.nodes[d.slot as usize].addr;
@@ -1139,6 +1242,9 @@ impl Graph {
         };
         let mut tm = PhaseMs::default();
         let t = std::time::Instant::now();
+        // Candidates that need the walker; the others only had edge words
+        // change (see `Node::ewords`).
+        let mut slow: FastSet<u32> = FastSet::default();
         if self.mask {
             let c = self.filter_dirty(
                 src,
@@ -1148,7 +1254,10 @@ impl Graph {
                 &mut changed_pages,
                 threads,
             );
-            for s in c {
+            for (s, sl) in c {
+                if sl {
+                    slow.insert(s);
+                }
                 push(self, s, &mut cands);
             }
         } else {
@@ -1157,16 +1266,19 @@ impl Graph {
                 if let Some(v) = self.footprint.get(p) {
                     let v: Vec<u32> = v.iter().map(|e| e.slot).collect();
                     for s in v {
+                        slow.insert(s);
                         push(self, s, &mut cands);
                     }
                 }
             }
         }
         for &s in forced {
+            slow.insert(s);
             push(self, s, &mut cands);
         }
         let retry = std::mem::take(&mut self.retry);
         for s in retry {
+            slow.insert(s);
             push(self, s, &mut cands);
         }
         st.candidates = cands.len() as u64;
@@ -1185,7 +1297,8 @@ impl Graph {
         // Header checks only read: done in parallel, applied here in order.
         let checks = {
             let g = &*self;
-            crate::par::map(threads, &cands, |&s| g.check(src, s))
+            let slow = &slow;
+            crate::par::map(threads, &cands, |&s| g.check(src, s, !slow.contains(&s)))
         };
         for (s, c) in cands.into_iter().zip(checks) {
             let tracked = match c {
@@ -1205,6 +1318,23 @@ impl Graph {
                     continue;
                 }
                 Check::Parse(tracked) => tracked,
+                Check::Fast(tracked, targets) => {
+                    st.fast += 1;
+                    st.reparsed += 1;
+                    act.reparsed.push(s);
+                    let n = &mut self.nodes[s as usize];
+                    let was_tracked = std::mem::replace(&mut n.tracked, tracked);
+                    if was_tracked && !tracked && n.indeg == 0 {
+                        self.pending.push(s);
+                    }
+                    for &t in &targets {
+                        if !self.map.contains_key(&t) && seen.insert(t) {
+                            queue.push((t, s));
+                        }
+                    }
+                    reparsed.push((s, targets));
+                    continue;
+                }
                 Check::List(tracked) => {
                     if let Some(d) = self.list_delta(src, s) {
                         st.lists_incremental += 1;
@@ -1268,7 +1398,7 @@ impl Graph {
                         let p = r.ok().flatten();
                         let fp = p
                             .as_ref()
-                            .map(|p| footprint_of(addr, &log, &p.edges))
+                            .map(|p| footprint_of(src, addr, &log, &p.edges, p.exact))
                             .unwrap_or_default();
                         (p, fp)
                     })
@@ -1276,7 +1406,7 @@ impl Graph {
             };
             tm.parse += ms(t);
             let t = std::time::Instant::now();
-            for (&(s, tracked), (r, fp)) in jobs.iter().zip(results) {
+            for (&(s, tracked), (r, mut fp)) in jobs.iter().zip(results) {
                 let (addr, was_tracked, size) = {
                     let n = &self.nodes[s as usize];
                     (n.addr, n.tracked, n.size)
@@ -1321,7 +1451,7 @@ impl Graph {
                 if was_tracked && !tracked && self.nodes[s as usize].indeg == 0 {
                     self.pending.push(s);
                 }
-                self.record_fp(s, &fp);
+                self.record_fp(s, &mut fp);
                 for &t in &p.edges {
                     if !self.map.contains_key(&t) && seen.insert(t) {
                         queue.push((t, s));
@@ -1467,6 +1597,7 @@ impl Graph {
             flags: ObjectFlags::NONE,
             refcount: None,
             edges: Vec::new(),
+            exact: true,
         };
         let slot = self.alloc(&p, t, false, false);
         self.nodes[slot as usize].stamp = round;
@@ -1499,7 +1630,7 @@ impl Graph {
         });
         let fp = parsed
             .as_ref()
-            .map(|p| footprint_of(a, &log, &p.edges))
+            .map(|p| footprint_of(src, a, &log, &p.edges, p.exact))
             .unwrap_or_default();
         Done {
             addr: a,
@@ -1518,7 +1649,7 @@ impl Graph {
         &mut self,
         a: u64,
         from: u32,
-        d: Done,
+        mut d: Done,
         round: u32,
         st: &mut PatchStats,
         act: &mut Activity,
@@ -1559,7 +1690,7 @@ impl Graph {
         st.added += 1;
         st.added_bytes += p.shallow_size;
         act.added.push((slot, from));
-        self.record_fp(slot, &d.fp);
+        self.record_fp(slot, &mut d.fp);
         for &t in &p.edges {
             if !self.map.contains_key(&t) && seen.insert(t) {
                 queue.push((t, slot));
@@ -1656,6 +1787,8 @@ enum Check {
     Leaf(Option<u64>),
     List(bool),
     Parse(bool),
+    /// Only edge words changed: (tracked, the edge targets read again).
+    Fast(bool, Vec<u64>),
 }
 
 /// What [`Graph::filter_dirty`] reads while pages are examined in
@@ -1677,7 +1810,9 @@ struct PageOut {
     read_failed: bool,
     /// New masked hash to store.
     hash: Option<u64>,
-    cands: Vec<u32>,
+    /// Slot, and whether it needs the walker (false: only its edge words
+    /// changed on this page).
+    cands: Vec<(u32, bool)>,
     unchanged: u64,
     first: u64,
     slice: u64,
@@ -1699,7 +1834,7 @@ impl PageCtx<'_> {
             if MemorySource::read(self.src, p * PAGE, &mut buf).is_err() {
                 o.changed = true;
                 o.read_failed = true;
-                o.cands = entries.iter().map(|e| e.slot).collect();
+                o.cands = entries.iter().map(|e| (e.slot, true)).collect();
                 return o;
             }
             for (w, c) in words.iter_mut().zip(buf.chunks_exact(8)) {
@@ -1716,10 +1851,11 @@ impl PageCtx<'_> {
         // Each entry: did the bytes its object read in this page change?
         // No node is touched unless they did.
         let mut dead = false;
+        let mut ew_idx: Vec<usize> = Vec::new();
+        let mut tmp = [0u64; (PAGE / 8) as usize];
         for e in entries.iter_mut() {
             let part = |lo: u16, hi: u16| {
-                let lo = (lo / 8) as usize;
-                let hi = (hi as usize).div_ceil(8).max(lo + 1).min(words.len());
+                let (lo, hi) = word_span(lo, hi);
                 hash_words(&words[lo..hi])
             };
             let mut h = part(e.lo, e.hi);
@@ -1738,6 +1874,37 @@ impl PageCtx<'_> {
                 e.slot = NONE;
                 continue;
             }
+            // The same bytes with the object's edge words zeroed: if that
+            // did not change, only edge words did.
+            let slow = match &n.ewords {
+                None => true,
+                Some(ew) => {
+                    let base = p * PAGE;
+                    ew_idx.clear();
+                    ew_idx.extend(
+                        ew.iter()
+                            .filter(|&&a| a / PAGE == p)
+                            .map(|&a| ((a - base) / 8) as usize),
+                    );
+                    let mut shape = |lo: u16, hi: u16| {
+                        let (lo, hi) = word_span(lo, hi);
+                        tmp[lo..hi].copy_from_slice(&words[lo..hi]);
+                        for &i in &ew_idx {
+                            if (lo..hi).contains(&i) {
+                                tmp[i] = 0;
+                            }
+                        }
+                        hash_words(&tmp[lo..hi])
+                    };
+                    let mut sh = shape(e.lo, e.hi);
+                    if e.hi2 > e.lo2 {
+                        sh = sh.rotate_left(13) ^ shape(e.lo2, e.hi2);
+                    }
+                    let sh = (sh as u32).max(1);
+                    let old_sh = std::mem::replace(&mut e.shape, sh);
+                    old == 0 || old_sh != sh
+                }
+            };
             if e.off == NOT_HERE {
                 o.readers += 1;
             } else if old == 0 {
@@ -1749,7 +1916,7 @@ impl PageCtx<'_> {
                 }
             }
             o.located += (e.off != NOT_HERE) as u64;
-            o.cands.push(e.slot);
+            o.cands.push((e.slot, slow));
         }
         if dead {
             entries.retain(|e| e.slot != NONE);
@@ -1809,4 +1976,37 @@ pub fn hash_words(w: &[u64]) -> u64 {
     }
     (h[0] ^ h[1].rotate_left(17) ^ h[2].rotate_left(31) ^ h[3].rotate_left(47))
         .wrapping_add(w.len() as u64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use heapspy_reader::source::mem::MemImage;
+    use heapspy_reader::TargetInfo;
+
+    #[test]
+    fn edge_words_match_fields_in_order() {
+        let (a, b) = (0x7000_0010u64, 0x7000_0020u64);
+        let mut page = vec![0u8; PAGE as usize];
+        // An object at +0x40: refcount, type, then fields a, b, a, 7.
+        for (i, w) in [1u64, 0x5000, a, b, a, 7].iter().enumerate() {
+            page[0x40 + i * 8..0x48 + i * 8].copy_from_slice(&w.to_le_bytes());
+        }
+        let mut m = MemImage::new(TargetInfo::LINUX_X86_64);
+        m.map(0x10000, page);
+        let r = [Range {
+            page: 0x10,
+            lo: 0x40,
+            hi: 0x70,
+            lo2: 0,
+            hi2: 0,
+        }];
+        let w = edge_words(&m, &r, &[a, b, a]).unwrap();
+        assert_eq!(&*w, &[0x10050, 0x10058, 0x10060]);
+        // A target that is no word there (derived by the walker): none.
+        assert!(edge_words(&m, &r, &[a, 0x9999_0000]).is_none());
+        // A third `a` has no word left.
+        assert!(edge_words(&m, &r, &[a, a, a]).is_none());
+        assert_eq!(edge_words(&m, &r, &[]).unwrap().len(), 0);
+    }
 }

@@ -31,8 +31,8 @@
 //! with reference readers that work on any [`MemorySource`].
 
 use heapspy_snapshot::{
-    ObjectFlags, PythonVersion, RootKind, SnapshotInfo, SnapshotWriter, SourceInfo, TypeId,
-    FORMAT_VERSION,
+    EdgeOrigin, ObjectFlags, PythonVersion, RootKind, SnapshotInfo, SnapshotWriter, SourceInfo,
+    TypeId, FORMAT_VERSION,
 };
 
 use crate::dump::DumpOptions;
@@ -263,6 +263,10 @@ pub struct ParsedObject {
     pub refcount: Option<u64>,
     /// Edge targets, in the order a dump lists them.
     pub edges: Vec<u64>,
+    /// Every edge was read from a field ([`heapspy_snapshot::EdgeOrigin::Exact`]),
+    /// none found by scanning memory: the edges are a function of the
+    /// object's bytes alone.
+    pub exact: bool,
 }
 
 /// A walker kept open across reads of a changing process, for tools that
@@ -329,6 +333,7 @@ impl Session<'_, '_> {
             shallow_size: c.obj.shallow_size,
             flags: c.obj.flags,
             refcount: c.obj.refcount,
+            exact: c.edges.iter().all(|e| e.origin == EdgeOrigin::Exact),
             edges: c.edges.into_iter().map(|e| e.target).collect(),
         }))
     }
@@ -358,6 +363,7 @@ impl Session<'_, '_> {
                 shallow_size: c.obj.shallow_size,
                 flags: c.obj.flags,
                 refcount: c.obj.refcount,
+                exact: c.edges.iter().all(|e| e.origin == EdgeOrigin::Exact),
                 edges: c.edges.into_iter().map(|e| e.target).collect(),
             },
             labels,

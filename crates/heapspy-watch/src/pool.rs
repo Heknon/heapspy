@@ -168,7 +168,7 @@ fn work(
             }
             type_name = names.get(&p.type_id.0).cloned().unwrap_or_default();
         }
-        fp = footprint_of(a, &log, &p.edges);
+        fp = footprint_of(src, a, &log, &p.edges, p.exact);
         if it.check && !still_live(src, a, type_addr) {
             parsed = None;
         }
