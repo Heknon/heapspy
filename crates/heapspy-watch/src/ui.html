@@ -6,86 +6,208 @@
 <title>heapspy live</title>
 <style>
 :root {
-  --bg: #0e1117; --panel: #141922; --line: #232a36; --fg: #e6e9f0; --dim: #828a98;
-  --read: #ffd25a; --add: #50dc78; --free: #ff5a5a; --accent: #4c9aff;
+  --bg: #0d1016; --panel: #131820; --panel2: #171d27; --line: #232a36; --line2: #2c3442;
+  --fg: #e6e9f0; --dim: #8a93a3; --dim2: #5d6676;
+  --read: #ffd25a; --add: #50dc78; --free: #ff5a5a; --grow: #ff9f43; --accent: #5aa2ff;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 }
 * { box-sizing: border-box; }
 html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg);
   font: 13px/1.4 Inter, ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif; }
-#app { display: grid; grid-template-columns: 290px 1fr 400px; grid-template-rows: 44px 1fr; height: 100vh; }
-header { grid-column: 1 / 4; display: flex; align-items: center; gap: 14px; padding: 0 16px;
-  border-bottom: 1px solid var(--line); background: var(--panel); }
-header h1 { font-size: 15px; margin: 0; font-weight: 700; }
-header .sub { color: var(--dim); }
-#crumbs { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; margin-left: 12px; }
-.chip { border: 1px solid var(--line); border-radius: 12px; padding: 2px 9px; cursor: pointer; color: var(--fg);
-  background: #1a2030; white-space: nowrap; max-width: 260px; overflow: hidden; text-overflow: ellipsis; }
+#app { display: grid; grid-template-columns: 272px 1fr 384px; grid-template-rows: 48px 1fr; height: 100vh; }
+header { grid-column: 1 / 4; display: flex; align-items: center; gap: 12px; padding: 0 14px;
+  border-bottom: 1px solid var(--line); background: var(--panel); min-width: 0; }
+header h1 { font-size: 15px; margin: 0; font-weight: 700; white-space: nowrap; }
+header h1 span { color: var(--accent); }
+#crumbs { display: flex; gap: 4px; align-items: center; min-width: 0; overflow: hidden; flex: 1 1 auto; }
+.chip { border: 1px solid var(--line2); border-radius: 12px; padding: 2px 9px; cursor: pointer; color: var(--fg);
+  background: #1a2030; white-space: nowrap; max-width: 220px; overflow: hidden; text-overflow: ellipsis; font-size: 12px; }
 .chip:hover { border-color: var(--accent); }
-#live { margin-left: auto; display: flex; align-items: center; gap: 8px; color: var(--dim); }
+.chip.cur { background: #22304a; border-color: #3a5a8a; }
+.sep { color: var(--dim2); }
+#searchbox { position: relative; flex: 0 0 340px; }
+#search { width: 100%; background: #0f141c; border: 1px solid var(--line2); color: var(--fg); border-radius: 8px;
+  padding: 6px 10px 6px 28px; font: inherit; outline: none; }
+#search:focus { border-color: var(--accent); box-shadow: 0 0 0 3px #5aa2ff22; }
+#searchbox::before { content: "⌕"; position: absolute; left: 9px; top: 4px; color: var(--dim); font-size: 16px; }
+#searchbox kbd { position: absolute; right: 8px; top: 7px; }
+#results { position: absolute; top: 38px; right: 0; width: 470px; background: var(--panel2); border: 1px solid var(--line2);
+  border-radius: 8px; box-shadow: 0 12px 32px #000a; max-height: 70vh; overflow: auto; display: none; z-index: 20; padding: 4px 0; }
+#results .grp { color: var(--dim); font-size: 11px; text-transform: uppercase; letter-spacing: .06em; padding: 8px 12px 3px; }
+#results .res { padding: 5px 12px; cursor: pointer; display: flex; gap: 8px; align-items: baseline; min-width: 0; }
+#results .res b { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+#results .res .ty { white-space: nowrap; }
+#results .res.on, #results .res:hover { background: #22304a; }
+#results .res .r { margin-left: auto; color: var(--dim); white-space: nowrap; font-variant-numeric: tabular-nums; }
+#results .none { padding: 8px 12px; color: var(--dim); }
+kbd { font: 11px var(--mono); color: var(--dim); border: 1px solid var(--line2); border-bottom-width: 2px; border-radius: 4px; padding: 0 4px; background: #0f141c; }
+#live { display: flex; align-items: center; gap: 7px; color: var(--dim); white-space: nowrap; font-size: 12px; }
 #dot { width: 8px; height: 8px; border-radius: 50%; background: var(--dim); }
-#dot.on { background: var(--add); box-shadow: 0 0 8px var(--add); }
-aside { overflow: auto; padding: 14px 16px; border-right: 1px solid var(--line); }
+#dot.on { background: var(--add); box-shadow: 0 0 8px var(--add); animation: pulse 2s infinite; }
+@keyframes pulse { 50% { opacity: .45; } }
+.iconbtn { background: none; border: 1px solid var(--line2); color: var(--dim); border-radius: 50%; width: 26px; height: 26px; cursor: pointer; font-weight: 700; padding: 0; }
+.iconbtn:hover { color: var(--fg); border-color: var(--accent); }
+aside { overflow: auto; padding: 12px 14px; border-right: 1px solid var(--line); background: var(--bg); }
 #inspector { border-right: 0; border-left: 1px solid var(--line); }
-.stat { margin-bottom: 12px; }
-.stat b { display: block; font-size: 20px; font-weight: 700; }
-.stat span { color: var(--dim); font-size: 12px; }
-h2 { font-size: 11px; text-transform: uppercase; letter-spacing: .08em; color: var(--dim); margin: 18px 0 8px; font-weight: 600; }
-#canvas-wrap { position: relative; overflow: hidden; }
-canvas { display: block; width: 100%; height: 100%; cursor: grab; }
+.tiles { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+.tile { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 7px 9px; min-width: 0; }
+.tile b { display: block; font-size: 15px; font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-variant-numeric: tabular-nums; }
+.tile span { color: var(--dim); font-size: 11px; }
+.note { color: var(--dim); font-size: 11.5px; margin-top: 8px; }
+h2 { font-size: 11px; text-transform: uppercase; letter-spacing: .08em; color: var(--dim); margin: 18px 0 7px; font-weight: 600;
+  display: flex; align-items: center; gap: 6px; }
+h2 .n { color: var(--dim2); font-weight: 500; letter-spacing: 0; text-transform: none; }
+h2 .act { margin-left: auto; text-transform: none; letter-spacing: 0; font-weight: 500; }
+#canvas-wrap { position: relative; overflow: hidden; background: radial-gradient(ellipse at center, #121823 0%, var(--bg) 70%); }
+canvas { display: block; width: 100%; height: 100%; cursor: grab; outline: none; }
 canvas.dragging { cursor: grabbing; }
-#tip { position: absolute; pointer-events: none; background: #1b2130ee; border: 1px solid var(--line);
-  padding: 7px 9px; border-radius: 6px; font-size: 12px; display: none; max-width: 320px; }
-#legend { position: absolute; left: 12px; bottom: 10px; color: var(--dim); font-size: 12px; display: flex; gap: 14px; }
-#legend i { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 5px; vertical-align: -1px; }
-#hint { position: absolute; right: 12px; bottom: 10px; color: var(--dim); font-size: 12px; }
+canvas.pointer { cursor: pointer; }
+#tip { position: absolute; pointer-events: none; background: #19202ce8; backdrop-filter: blur(4px); border: 1px solid var(--line2);
+  padding: 8px 10px; border-radius: 8px; font-size: 12px; display: none; width: 270px; box-shadow: 0 8px 24px #0008; z-index: 5; }
+#tip .t { font-weight: 700; font-size: 13px; word-break: break-all; }
+#tip .row { display: flex; justify-content: space-between; gap: 8px; color: var(--dim); }
+#tip .row b { color: var(--fg); font-weight: 600; }
+#tip .foot { color: var(--dim2); margin-top: 5px; font-size: 11px; }
+#legend { position: absolute; left: 10px; bottom: 10px; background: #131820d8; border: 1px solid var(--line); border-radius: 8px;
+  padding: 7px 10px; font-size: 11.5px; color: var(--dim); max-width: calc(100% - 20px); }
+#legend .l1, #legend .l2 { display: flex; flex-wrap: wrap; gap: 4px 12px; align-items: center; }
+#legend .l2 { margin-top: 4px; }
+#legend i { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 4px; vertical-align: -1px; }
+#legend svg { vertical-align: -3px; margin-right: 3px; }
+#tools { position: absolute; right: 10px; top: 10px; display: flex; flex-direction: column; gap: 4px; }
+#tools button { width: 30px; height: 30px; padding: 0; font-size: 15px; }
+#hint { position: absolute; right: 10px; bottom: 10px; color: var(--dim2); font-size: 11.5px; }
+#banner { position: absolute; left: 50%; top: 12px; transform: translateX(-50%); background: #1d2636; border: 1px solid var(--line2);
+  border-radius: 8px; padding: 6px 12px; font-size: 12px; color: var(--dim); display: none; white-space: nowrap; }
 table { width: 100%; border-collapse: collapse; }
-td { padding: 3px 4px; border-bottom: 1px solid #1c222d; vertical-align: top; }
-td.num { text-align: right; color: var(--dim); white-space: nowrap; font-variant-numeric: tabular-nums; }
+td { padding: 4px 4px; border-bottom: 1px solid #1a202a; vertical-align: top; }
+td.num { text-align: right; color: var(--dim); white-space: nowrap; font-variant-numeric: tabular-nums; font-size: 12px; }
 tr.click { cursor: pointer; }
-tr.click:hover td { background: #1a2030; }
-.lbl { color: #9ec5ff; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; word-break: break-all; }
+tr.click:hover td { background: #182030; }
+tr.sel td { background: #1d2a40; }
+.lbl { color: #9ec5ff; font-family: var(--mono); font-size: 12px; word-break: break-all; }
+.val { color: #c3e88d; font-family: var(--mono); font-size: 12px; word-break: break-all; }
 .ty { color: var(--dim); }
-.mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
-.kv { display: grid; grid-template-columns: 120px 1fr; gap: 3px 10px; }
+.tyc { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 5px; vertical-align: 0; }
+.mono { font-family: var(--mono); font-size: 12px; }
+.dim2 { color: var(--dim2); }
+.kv { display: grid; grid-template-columns: 110px 1fr; gap: 3px 10px; font-size: 12.5px; }
 .kv div:nth-child(odd) { color: var(--dim); }
-.big { font-size: 18px; font-weight: 700; word-break: break-all; }
+.big { font-size: 18px; font-weight: 700; word-break: break-all; line-height: 1.25; }
 .flash { animation: flash 1.2s ease-out; }
-@keyframes flash { from { background: #50dc7840; } to { background: transparent; } }
-button { background: #1a2030; color: var(--fg); border: 1px solid var(--line); border-radius: 6px; padding: 5px 10px; cursor: pointer; }
+@keyframes flash { from { background: #50dc7830; } to { background: transparent; } }
+button { background: #1a2030; color: var(--fg); border: 1px solid var(--line2); border-radius: 6px; padding: 5px 10px; cursor: pointer; font: inherit; font-size: 12.5px; }
 button:hover { border-color: var(--accent); }
-.thread { margin-bottom: 10px; }
-.frame { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11.5px; color: var(--dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+button.primary { background: #23406a; border-color: #2f5a94; }
+.btns { display: flex; gap: 6px; flex-wrap: wrap; margin: 10px 0 4px; }
+.thread { margin-bottom: 10px; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 6px 8px; }
+.thread .th { color: var(--dim); font-size: 11.5px; margin-bottom: 3px; display: flex; justify-content: space-between; }
+.frame { font-family: var(--mono); font-size: 11px; color: var(--dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; line-height: 1.55; }
 .frame b { color: var(--fg); font-weight: 600; }
+.frame.top b { color: #ffd98a; }
+.op { font-family: var(--mono); font-size: 10px; color: #b9a2ff; background: #2a2340; border-radius: 3px; padding: 0 4px; margin-left: 4px; }
 .empty { color: var(--dim); }
-.pathc { display: flex; flex-wrap: wrap; gap: 4px; }
+.pathc { display: flex; flex-direction: column; gap: 2px; }
+.pathc .step { display: flex; gap: 6px; align-items: baseline; cursor: pointer; padding: 2px 4px; border-radius: 4px; min-width: 0; }
+.pathc .step:hover { background: #182030; }
+.pathc .step .lbl { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.pathc .step .r { margin-left: auto; color: var(--dim); white-space: nowrap; font-size: 12px; }
+.grow { display: flex; align-items: center; gap: 8px; padding: 5px 6px; border-radius: 6px; cursor: pointer; }
+.grow:hover { background: #182030; }
+.grow .nm { flex: 1; min-width: 0; }
+.grow .nm div { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.grow .rate { color: var(--grow); font-weight: 600; font-size: 12px; white-space: nowrap; text-align: right; flex: 0 0 auto; }
+.grow .rate svg { margin-top: 2px; margin-left: auto; }
+.up { color: var(--grow); }
+.down { color: #6fb7ff; }
+.bar { height: 5px; background: #1c2330; border-radius: 3px; overflow: hidden; margin-top: 2px; }
+.bar i { display: block; height: 100%; border-radius: 3px; }
+.typerow td:first-child { max-width: 150px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.progress { height: 3px; background: #1c2330; border-radius: 2px; overflow: hidden; margin: 10px 0; }
+.progress i { display: block; height: 100%; width: 30%; background: var(--accent); animation: prog 1s ease-in-out infinite; }
+@keyframes prog { from { margin-left: -30%; } to { margin-left: 100%; } }
+.filter { width: 100%; background: #0f141c; border: 1px solid var(--line2); color: var(--fg); border-radius: 6px; padding: 4px 8px; font: inherit; font-size: 12px; margin-bottom: 6px; outline: none; }
+.filter:focus { border-color: var(--accent); }
+.more { margin-top: 6px; }
+.pills { display: flex; flex-wrap: wrap; gap: 4px; margin-bottom: 6px; }
+.pill { font-size: 11.5px; background: #1a2030; border: 1px solid var(--line); border-radius: 10px; padding: 1px 7px; color: var(--dim); }
+.pill b { color: var(--fg); font-weight: 600; }
+#help { position: fixed; inset: 0; background: #05080cc0; display: none; align-items: center; justify-content: center; z-index: 50; }
+#help .box { background: var(--panel2); border: 1px solid var(--line2); border-radius: 12px; width: min(820px, 92vw); max-height: 88vh; overflow: auto;
+  padding: 20px 24px; box-shadow: 0 20px 60px #000c; }
+#help h3 { margin: 0 0 4px; font-size: 17px; }
+#help .cols { display: grid; grid-template-columns: 1fr 1fr; gap: 6px 28px; }
+#help .it { display: flex; gap: 10px; align-items: flex-start; margin: 7px 0; }
+#help .it svg { flex: 0 0 auto; }
+#help .keys { display: grid; grid-template-columns: max-content 1fr; gap: 6px 14px; font-size: 12.5px; align-items: baseline; }
+#help .keys > span { white-space: nowrap; }
+.spark { display: block; }
 </style>
 </head>
 <body>
 <div id="app">
   <header>
-    <h1>heapspy · live</h1><span class="sub" id="sub"></span>
+    <h1>heapspy <span>live</span></h1>
     <div id="crumbs"></div>
+    <div id="searchbox"><input id="search" placeholder="Search type, name or address" autocomplete="off" spellcheck="false"><kbd>/</kbd><div id="results"></div></div>
     <div id="live"><div id="dot"></div><span id="livetxt">connecting…</span></div>
+    <button class="iconbtn" id="helpbtn" title="What am I looking at? (?)">?</button>
   </header>
   <aside id="stats">
-    <div class="stat"><b id="s-objects">–</b><span>objects in the graph</span></div>
-    <div class="stat"><b id="s-dirty">–</b><span>pages changed last round</span></div>
-    <div class="stat"><b id="s-reread">–</b><span>objects re-read</span></div>
-    <div class="stat"><b id="s-addfree">–</b><span>added / freed</span></div>
-    <div class="stat"><b id="s-bytes">–</b><span>read from the process</span></div>
-    <div class="stat"><b id="s-round">–</b><span>round · time it took</span></div>
-    <div class="stat"><span id="s-dom"></span></div>
-    <h2>Threads (Python stacks, live)</h2>
+    <div class="tiles">
+      <div class="tile"><b id="s-objects">–</b><span>live objects</span></div>
+      <div class="tile"><b id="s-heap">–</b><span>heap (retained)</span></div>
+      <div class="tile"><b id="s-dirty">–</b><span id="s-dirty2">heap pages changed</span></div>
+      <div class="tile"><b id="s-reread">–</b><span>objects re-read</span></div>
+      <div class="tile"><b id="s-addfree">–</b><span>objects added, freed</span></div>
+      <div class="tile"><b id="s-round">–</b><span>round · its time</span></div>
+    </div>
+    <div class="note" id="s-dom"></div>
+    <h2>Growing <span class="n" id="grow-win"></span></h2>
+    <div id="growing" class="empty">watching… (needs a few seconds)</div>
+    <h2>Threads <span class="n">Python stacks, live</span></h2>
     <div id="threads" class="empty">–</div>
   </aside>
   <div id="canvas-wrap">
-    <canvas id="c"></canvas>
+    <canvas id="c" tabindex="0"></canvas>
     <div id="tip"></div>
-    <div id="legend"><span><i style="background:var(--read)"></i>re-read</span><span><i style="background:var(--add)"></i>added</span><span><i style="background:var(--free)"></i>freed</span><span>size grows with retained bytes · lines = dominator tree</span></div>
-    <div id="hint">click: inspect · double-click: zoom in · drag / wheel: pan &amp; zoom</div>
+    <div id="banner"></div>
+    <div id="tools">
+      <button id="zin" title="Zoom in (+)">+</button>
+      <button id="zout" title="Zoom out (−)">−</button>
+      <button id="zfit" title="Fit (0)">⤢</button>
+    </div>
+    <div id="legend"></div>
   </div>
-  <aside id="inspector"><div class="empty">Click an object to inspect it.</div></aside>
+  <aside id="inspector"></aside>
 </div>
+<div id="help"><div class="box">
+  <h3>Reading the live heap</h3>
+  <div class="ty" style="margin-bottom:12px">heapspy reads a running Python process from outside and keeps its object graph up to date, round by round. The picture is the <b>dominator tree</b>: an object's children are what it alone keeps alive.</div>
+  <div class="cols">
+    <div>
+      <div class="it"><svg width="34" height="34"><circle cx="17" cy="17" r="14" fill="#4c9aff"/></svg><div><b>Bubble</b>: one object. Its area grows with the bytes it <i>retains</i> (itself plus everything only it keeps alive). Colour = Python type.</div></div>
+      <div class="it"><svg width="34" height="34"><circle cx="21" cy="13" r="10" fill="#4c9aff" opacity=".35"/><circle cx="18" cy="16" r="10" fill="#4c9aff" opacity=".55"/><circle cx="15" cy="19" r="10" fill="#4c9aff" opacity=".8" stroke="#4c9aff" stroke-dasharray="3 2"/></svg><div><b>Stack</b>: many small objects of one type, held by the same parent ("179999 × dict"). Click it to list them; double-click its parent to see the largest ones.</div></div>
+      <div class="it"><svg width="34" height="34"><circle cx="17" cy="17" r="15" fill="#ffd25a" opacity=".3"/><circle cx="17" cy="17" r="9" fill="#36b37e"/></svg><div><b>Yellow glow</b>: objects under it were re-read this round (their memory changed).</div></div>
+    </div>
+    <div>
+      <div class="it"><svg width="34" height="34"><circle cx="17" cy="17" r="13" fill="none" stroke="#50dc78" stroke-width="3"/><circle cx="17" cy="17" r="8" fill="#36b37e"/></svg><div><b>Green ring</b>: new objects appeared under it this round. <b style="color:#ff5a5a">Red ring</b>: objects under it were freed.</div></div>
+      <div class="it"><svg width="34" height="34"><text x="4" y="22" fill="#ff9f43" font-size="16" font-weight="700">▲</text></svg><div><b>Orange ▲</b>: it has kept growing over the last minute (a leak shows up here, and in <i>Growing</i> on the left).</div></div>
+      <div class="it"><svg width="34" height="34"><line x1="4" y1="30" x2="30" y2="4" stroke="#7d8798" stroke-width="3"/></svg><div><b>Lines</b>: "keeps alive". Thicker = a larger share of the view.</div></div>
+    </div>
+  </div>
+  <h3 style="margin-top:14px;font-size:14px">Mouse and keys</h3>
+  <div class="keys" id="keys">
+    <span><kbd>click</kbd></span><div>inspect an object (right panel: its fields read live, who refers to it, what it keeps alive)</div>
+    <span><kbd>double-click</kbd> <kbd>Enter</kbd></span><div>zoom into what it keeps alive</div>
+    <span><kbd>Backspace</kbd></span><div>zoom out one level (or click the breadcrumbs at the top)</div>
+    <span><kbd>← → ↑ ↓</kbd></span><div>move between siblings / to the parent / to the largest child</div>
+    <span><kbd>/</kbd></span><div>search by type (<span class="mono">dict</span>), name (<span class="mono">CACHE</span>) or address (<span class="mono">7f2b86e80180</span>)</div>
+    <span><kbd>drag</kbd> <kbd>wheel</kbd> <kbd>+ − 0</kbd></span><div>pan, zoom, fit</div>
+    <span><kbd>Esc</kbd></span><div>close this, clear the search or the selection</div>
+  </div>
+  <div style="text-align:right;margin-top:14px"><button class="primary" id="helpclose">Got it</button></div>
+</div></div>
 <script>
 "use strict";
 // ---- data source: the live server, or recorded responses (replay) -------------
@@ -94,7 +216,7 @@ let replayStart = performance.now();
 async function api(path) {
   if (!REPLAY) {
     const r = await fetch(path, { cache: "no-store" });
-    if (!r.ok) throw new Error((await r.json()).error || r.status);
+    if (!r.ok) { let m = r.status; try { m = (await r.json()).error || m; } catch (e) { /* not json */ } throw new Error(m); }
     return r.json();
   }
   const frames = REPLAY.frames;
@@ -118,51 +240,83 @@ async function api(path) {
 
 // ---- helpers ---------------------------------------------------------------
 const $ = (id) => document.getElementById(id);
-const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 function human(b) {
   if (b == null) return "–";
+  const neg = b < 0; b = Math.abs(b);
   const u = ["B", "KB", "MB", "GB"]; let i = 0;
-  while (Math.abs(b) >= 1024 && i < 3) { b /= 1024; i++; }
-  return i ? b.toFixed(1) + " " + u[i] : b + " B";
+  while (b >= 1024 && i < 3) { b /= 1024; i++; }
+  return (neg ? "−" : "") + (i ? b.toFixed(b >= 100 ? 0 : 1) + " " + u[i] : Math.round(b) + " B");
 }
 function count(n) {
   if (n == null) return "–";
-  if (n >= 1e6) return (n / 1e6).toFixed(2) + "M";
-  if (n >= 1e4) return (n / 1e3).toFixed(0) + "k";
-  if (n >= 1e3) return (n / 1e3).toFixed(1) + "k";
-  return String(n);
+  const a = Math.abs(n), s = n < 0 ? "−" : "";
+  if (a >= 1e6) return s + (a / 1e6).toFixed(2) + "M";
+  if (a >= 1e4) return s + (a / 1e3).toFixed(0) + "k";
+  if (a >= 1e3) return s + (a / 1e3).toFixed(1) + "k";
+  return s + String(Math.round(a));
 }
+const full = (n) => (n == null ? "–" : Number(n).toLocaleString("en-US"));
+const rate = (bps) => (bps >= 0 ? "+" : "−") + human(Math.abs(bps) * 60) + "/min";
 const TYPE_COLORS = { dict: [76,154,255], list: [54,179,126], str: [255,171,0], tuple: [160,112,224], int: [0,184,217],
-  float: [121,226,242], module: [255,116,82], type: [247,141,167], function: [255,196,0], code: [179,186,197], frame: [179,186,197], "": [200,200,210] };
+  float: [121,226,242], module: [255,116,82], type: [247,141,167], function: [255,196,0], code: [179,186,197], frame: [179,186,197],
+  set: [111,207,151], bytes: [230,150,60], cell: [150,160,180], "": [200,200,210] };
 function typeColor(t) {
   if (TYPE_COLORS[t]) return TYPE_COLORS[t];
   let h = 0; for (const c of t) h = (h * 31 + c.charCodeAt(0)) >>> 0;
-  const hue = (h % 360) / 360, s = 0.65, l = 0.62;
+  const hue = (h % 360) / 360, s = 0.62, l = 0.64;
   const f = (n) => { const k = (n + hue * 12) % 12; const a = s * Math.min(l, 1 - l);
     return Math.round(255 * (l - a * Math.max(-1, Math.min(k - 3, 9 - k, 1)))); };
   return (TYPE_COLORS[t] = [f(0), f(8), f(4)]);
 }
 const rgba = (c, a) => `rgba(${c[0]},${c[1]},${c[2]},${a})`;
+const tyDot = (t) => `<span class="tyc" style="background:${rgba(typeColor(t || ""), 1)}"></span>`;
+const shortType = (t) => (t || "").replace(/^__main__\./, "");
+// CPython 3.13 opcode names, including specialized and instrumented ones.
+const OPNAMES = ("CACHE BEFORE_ASYNC_WITH BEFORE_WITH BINARY_OP_INPLACE_ADD_UNICODE BINARY_SLICE BINARY_SUBSCR CHECK_EG_MATCH CHECK_EXC_MATCH CLEANUP_THROW DELETE_SUBSCR END_ASYNC_FOR END_FOR END_SEND EXIT_INIT_CHECK FORMAT_SIMPLE FORMAT_WITH_SPEC GET_AITER RESERVED GET_ANEXT GET_ITER GET_LEN GET_YIELD_FROM_ITER INTERPRETER_EXIT LOAD_ASSERTION_ERROR LOAD_BUILD_CLASS LOAD_LOCALS MAKE_FUNCTION MATCH_KEYS MATCH_MAPPING MATCH_SEQUENCE NOP POP_EXCEPT POP_TOP PUSH_EXC_INFO PUSH_NULL RETURN_GENERATOR RETURN_VALUE SETUP_ANNOTATIONS STORE_SLICE STORE_SUBSCR TO_BOOL UNARY_INVERT UNARY_NEGATIVE UNARY_NOT WITH_EXCEPT_START BINARY_OP BUILD_CONST_KEY_MAP BUILD_LIST BUILD_MAP BUILD_SET BUILD_SLICE BUILD_STRING BUILD_TUPLE CALL CALL_FUNCTION_EX CALL_INTRINSIC_1 CALL_INTRINSIC_2 CALL_KW COMPARE_OP CONTAINS_OP CONVERT_VALUE COPY COPY_FREE_VARS DELETE_ATTR DELETE_DEREF DELETE_FAST DELETE_GLOBAL DELETE_NAME DICT_MERGE DICT_UPDATE ENTER_EXECUTOR EXTENDED_ARG FOR_ITER GET_AWAITABLE IMPORT_FROM IMPORT_NAME IS_OP JUMP_BACKWARD JUMP_BACKWARD_NO_INTERRUPT JUMP_FORWARD LIST_APPEND LIST_EXTEND LOAD_ATTR LOAD_CONST LOAD_DEREF LOAD_FAST LOAD_FAST_AND_CLEAR LOAD_FAST_CHECK LOAD_FAST_LOAD_FAST LOAD_FROM_DICT_OR_DEREF LOAD_FROM_DICT_OR_GLOBALS LOAD_GLOBAL LOAD_NAME LOAD_SUPER_ATTR MAKE_CELL MAP_ADD MATCH_CLASS POP_JUMP_IF_FALSE POP_JUMP_IF_NONE POP_JUMP_IF_NOT_NONE POP_JUMP_IF_TRUE RAISE_VARARGS RERAISE RETURN_CONST SEND SET_ADD SET_FUNCTION_ATTRIBUTE SET_UPDATE STORE_ATTR STORE_DEREF STORE_FAST STORE_FAST_LOAD_FAST STORE_FAST_STORE_FAST STORE_GLOBAL STORE_NAME SWAP UNPACK_EX UNPACK_SEQUENCE YIELD_VALUE - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - RESUME BINARY_OP_ADD_FLOAT BINARY_OP_ADD_INT BINARY_OP_ADD_UNICODE BINARY_OP_MULTIPLY_FLOAT BINARY_OP_MULTIPLY_INT BINARY_OP_SUBTRACT_FLOAT BINARY_OP_SUBTRACT_INT BINARY_SUBSCR_DICT BINARY_SUBSCR_GETITEM BINARY_SUBSCR_LIST_INT BINARY_SUBSCR_STR_INT BINARY_SUBSCR_TUPLE_INT CALL_ALLOC_AND_ENTER_INIT CALL_BOUND_METHOD_EXACT_ARGS CALL_BOUND_METHOD_GENERAL CALL_BUILTIN_CLASS CALL_BUILTIN_FAST CALL_BUILTIN_FAST_WITH_KEYWORDS CALL_BUILTIN_O CALL_ISINSTANCE CALL_LEN CALL_LIST_APPEND CALL_METHOD_DESCRIPTOR_FAST CALL_METHOD_DESCRIPTOR_FAST_WITH_KEYWORDS CALL_METHOD_DESCRIPTOR_NOARGS CALL_METHOD_DESCRIPTOR_O CALL_NON_PY_GENERAL CALL_PY_EXACT_ARGS CALL_PY_GENERAL CALL_STR_1 CALL_TUPLE_1 CALL_TYPE_1 COMPARE_OP_FLOAT COMPARE_OP_INT COMPARE_OP_STR CONTAINS_OP_DICT CONTAINS_OP_SET FOR_ITER_GEN FOR_ITER_LIST FOR_ITER_RANGE FOR_ITER_TUPLE LOAD_ATTR_CLASS LOAD_ATTR_GETATTRIBUTE_OVERRIDDEN LOAD_ATTR_INSTANCE_VALUE LOAD_ATTR_METHOD_LAZY_DICT LOAD_ATTR_METHOD_NO_DICT LOAD_ATTR_METHOD_WITH_VALUES LOAD_ATTR_MODULE LOAD_ATTR_NONDESCRIPTOR_NO_DICT LOAD_ATTR_NONDESCRIPTOR_WITH_VALUES LOAD_ATTR_PROPERTY LOAD_ATTR_SLOT LOAD_ATTR_WITH_HINT LOAD_GLOBAL_BUILTIN LOAD_GLOBAL_MODULE LOAD_SUPER_ATTR_ATTR LOAD_SUPER_ATTR_METHOD RESUME_CHECK SEND_GEN STORE_ATTR_INSTANCE_VALUE STORE_ATTR_SLOT STORE_ATTR_WITH_HINT STORE_SUBSCR_DICT STORE_SUBSCR_LIST_INT TO_BOOL_ALWAYS_TRUE TO_BOOL_BOOL TO_BOOL_INT TO_BOOL_LIST TO_BOOL_NONE TO_BOOL_STR UNPACK_SEQUENCE_LIST UNPACK_SEQUENCE_TUPLE UNPACK_SEQUENCE_TWO_TUPLE - - - - - - - - - - - - - INSTRUMENTED_RESUME INSTRUMENTED_END_FOR INSTRUMENTED_END_SEND INSTRUMENTED_RETURN_VALUE INSTRUMENTED_RETURN_CONST INSTRUMENTED_YIELD_VALUE INSTRUMENTED_LOAD_SUPER_ATTR INSTRUMENTED_FOR_ITER INSTRUMENTED_CALL INSTRUMENTED_CALL_KW INSTRUMENTED_CALL_FUNCTION_EX INSTRUMENTED_INSTRUCTION INSTRUMENTED_JUMP_FORWARD INSTRUMENTED_JUMP_BACKWARD INSTRUMENTED_POP_JUMP_IF_TRUE INSTRUMENTED_POP_JUMP_IF_FALSE INSTRUMENTED_POP_JUMP_IF_NONE INSTRUMENTED_POP_JUMP_IF_NOT_NONE INSTRUMENTED_LINE -").split(" ");
+const opname = (o) => (o == null ? "" : (OPNAMES[o] && OPNAMES[o] !== "-" ? OPNAMES[o] : "op " + o));
+function spark(vals, w, h, color) {
+  if (!vals || vals.length < 2) return `<svg class="spark" width="${w}" height="${h}"></svg>`;
+  let lo = Math.min(...vals), hi = Math.max(...vals);
+  if (hi - lo < 1e-9) { hi += 1; lo -= 1; }
+  const pts = vals.map((v, i) => `${(i / (vals.length - 1) * (w - 2) + 1).toFixed(1)},${(h - 2 - (v - lo) / (hi - lo) * (h - 4)).toFixed(1)}`);
+  return `<svg class="spark" width="${w}" height="${h}"><polyline points="${pts.join(" ")}" fill="none" stroke="${color}" stroke-width="1.5" stroke-linejoin="round"/></svg>`;
+}
+function store(k, v) { try { if (v === undefined) return localStorage.getItem(k); localStorage.setItem(k, v); } catch (e) { /* no storage */ } return null; }
 
 // ---- state -----------------------------------------------------------------
 const canvas = $("c"), ctx = canvas.getContext("2d");
 let W = 0, H = 0, DPR = 1;
 let view = [];            // stack of {addr, label}; empty = whole heap
-let frame = null, prev = null, frameAt = 0;
-let layout = new Map(), prevLayout = new Map();
-let selected = null;
+let gen = 0;              // bumps on every zoom, so late answers are dropped
+let frame = null, topF = null, frameAt = 0;
+let L = null, prevPos = new Map();   // layout, and positions drawn before it
+let selected = null;      // node id or address
 let pan = { x: 0, y: 0, k: 1 };
 let hover = null;
+let loading = 0;          // when a zoom started, until its first frame
+const hist = new Map();   // node id -> [[t, retained], ...] (growth)
+const typeHist = [];      // [{t, types: Map(type -> [count, bytes])}]
 
 function resize() {
   const r = canvas.parentElement.getBoundingClientRect();
   DPR = window.devicePixelRatio || 1; W = r.width; H = r.height;
-  canvas.width = W * DPR; canvas.height = H * DPR;
+  canvas.width = Math.round(W * DPR); canvas.height = Math.round(H * DPR);
+  if (frame) L = computeLayout(frame.nodes || []);
 }
 window.addEventListener("resize", resize);
 
-// Radial tree: wedge per child by retained^0.35, ring per depth; children by id
-// so positions stay put as sizes change.
+// ---- layout ----------------------------------------------------------------
+// Radial tree. Each subtree gets an angle in proportion to how many leaves
+// it has (so the picture is balanced, not one fat wedge), rings are spaced
+// so neighbouring bubbles cannot overlap, and the whole thing is stretched
+// to fill the canvas. Children are ordered by id so positions stay put
+// while sizes change.
+function bubbleR(n, total, isRoot) {
+  const rmax = Math.max(26, Math.min(72, Math.min(W, H) * 0.08));
+  if (isRoot) return Math.max(20, rmax * 0.42);
+  return Math.max(3.5, rmax * Math.pow(Math.max(n.retained, 0) / Math.max(total, 1), 0.42));
+}
 function computeLayout(nodes) {
   const byId = new Map(nodes.map((n) => [n.id, n]));
   const kids = new Map();
@@ -171,150 +325,504 @@ function computeLayout(nodes) {
     if (n.parent && byId.has(n.parent)) { if (!kids.has(n.parent)) kids.set(n.parent, []); kids.get(n.parent).push(n.id); }
     else if (rootId === null) rootId = n.id;
   }
-  for (const k of kids.values()) k.sort();
-  const total = rootId ? Math.max(byId.get(rootId).retained, 1) : 1;
-  let depthMax = 1;
-  (function d(i, k) { depthMax = Math.max(depthMax, k); for (const c of kids.get(i) || []) d(c, k + 1); })(rootId, 0);
-  const ring = Math.min(W, H) * 0.46 / Math.max(depthMax, 2);
   const out = new Map();
-  (function place(i, a0, a1, depth) {
-    const a = (a0 + a1) / 2, r = depth * ring;
-    out.set(i, { x: r * Math.cos(a), y: r * Math.sin(a), node: byId.get(i), depth });
+  if (rootId === null) return { map: out, total: 1, rootId, kids };
+  for (const [p, k] of kids) {
+    // Samples largest first, the rest by id (stable).
+    k.sort((a, b) => (byId.get(a).sample && byId.get(b).sample) ? byId.get(b).retained - byId.get(a).retained : (a < b ? -1 : 1));
+  }
+  const total = Math.max(byId.get(rootId).retained, 1);
+  // Members of a stack (samples) are sized against each other.
+  const maxSample = new Map();
+  for (const n of nodes) if (n.sample) maxSample.set(n.parent, Math.max(maxSample.get(n.parent) || 1, n.retained));
+  const sizeOf = (i) => {
+    const n = byId.get(i);
+    if (n.sample) return 5 + 12 * Math.sqrt(Math.max(n.retained, 0) / maxSample.get(n.parent));
+    return bubbleR(n, total, i === rootId);
+  };
+  // A chain of only children (the view's object, then its one stack) is
+  // drawn as a short stem above the centre instead of a lopsided fan.
+  const chain = [rootId];
+  while (chain.length < 3 && (kids.get(chain[chain.length - 1]) || []).length === 1 && (kids.get(kids.get(chain[chain.length - 1])[0]) || []).length) chain.push(kids.get(chain[chain.length - 1])[0]);
+  const centre = chain[chain.length - 1];
+  const rad = new Map(), wt = new Map(), depthOf = new Map();
+  let depthMax = 0;
+  const ringR = [];
+  (function walk(i, d) {
+    const n = byId.get(i), r = sizeOf(i);
+    rad.set(i, r); depthOf.set(i, d); depthMax = Math.max(depthMax, d);
+    ringR[d] = Math.max(ringR[d] || 0, r);
+    let w = 0;
+    for (const c of kids.get(i) || []) w += walk(c, d + 1);
+    const own = 1 + 1.2 * r / 64;
+    w = Math.max(w, own);
+    wt.set(i, w);
+    return w;
+  })(centre, 0);
+  // Ring radii: far enough apart for the largest bubbles on both rings.
+  const ring = [0];
+  for (let d = 1; d <= depthMax; d++) ring[d] = ring[d - 1] + ringR[d - 1] + ringR[d] + 26;
+  // Rings also need enough circumference for their bubbles.
+  for (let d = 1; d <= depthMax; d++) {
+    let need = 0;
+    for (const [i, dd] of depthOf) if (dd === d) need += 2 * rad.get(i) + 8;
+    ring[d] = Math.max(ring[d], need / (2 * Math.PI) * 1.05);
+    if (d > 1) ring[d] = Math.max(ring[d], ring[d - 1] + ringR[d - 1] + ringR[d] + 18);
+  }
+  // The angle a subtree needs at least: room for its own bubble on its
+  // ring, and for its children's subtrees.
+  const minA = new Map();
+  const need = (i) => {
+    const d = depthOf.get(i);
+    let m = d ? (2 * rad.get(i) + 10) / ring[d] : 0;
+    let sum = 0;
+    for (const c of kids.get(i) || []) sum += need(c);
+    m = Math.max(m, sum);
+    minA.set(i, m);
+    return m;
+  };
+  // Subtrees crowded on different rings can still add up to more than a
+  // circle: then push every ring out (angles needed shrink as rings grow).
+  const all = need(centre);
+  if (all > 2 * Math.PI * 0.97) {
+    const f = all / (2 * Math.PI * 0.97);
+    for (let d = 1; d <= depthMax; d++) ring[d] *= f;
+    need(centre);
+  }
+  // Each child gets its minimum, and the rest is shared by leaf count.
+  (function place(i, a0, a1) {
+    const d = depthOf.get(i), a = (a0 + a1) / 2;
+    out.set(i, { x: ring[d] * Math.cos(a), y: ring[d] * Math.sin(a), a, r: rad.get(i), node: byId.get(i), depth: d });
     const ch = kids.get(i) || [];
-    const ws = ch.map((c) => Math.pow(Math.max(byId.get(c).retained, 1), 0.35));
-    const s = ws.reduce((x, y) => x + y, 0);
+    const span = a1 - a0;
+    const mins = ch.reduce((x, c) => x + minA.get(c), 0);
+    const s = ch.reduce((x, c) => x + wt.get(c), 0);
+    const spare = Math.max(0, span - mins), squeeze = mins > span ? span / mins : 1;
     let st = a0;
-    ch.forEach((c, j) => { const p = (a1 - a0) * ws[j] / s; place(c, st, st + p, depth + 1); st += p; });
-  })(rootId, -Math.PI / 2, 1.5 * Math.PI, 0);
-  return { map: out, total, rootId, ring };
+    for (const c of ch) { const p = minA.get(c) * squeeze + spare * wt.get(c) / s; place(c, st, st + p); st += p; }
+  })(centre, -Math.PI / 2, 1.5 * Math.PI);
+  for (let j = chain.length - 2, y = 0; j >= 0; j--) {
+    const r = sizeOf(chain[j]);
+    y -= rad.get(chain[j + 1]) + r + 40;
+    rad.set(chain[j], r);
+    out.set(chain[j], { x: 0, y, a: -Math.PI / 2, r, node: byId.get(chain[j]), depth: -1 });
+  }
+  // Fit: stretch to the canvas (an ellipse), leaving room for labels.
+  let mx = 1, my = 1;
+  for (const p of out.values()) { mx = Math.max(mx, Math.abs(p.x) + p.r); my = Math.max(my, Math.abs(p.y) + p.r); }
+  const availX = W / 2 - 120, availY = H / 2 - 78;
+  let sx = availX / mx, sy = availY / my;
+  const s0 = Math.min(sx, sy);
+  sx = Math.min(sx, s0 * 1.45); sy = Math.min(sy, s0 * 1.45);
+  const shrink = Math.min(1, Math.max(0.55, s0));   // bubbles shrink a little when crowded
+  for (const p of out.values()) { p.x *= sx; p.y *= sy; p.r *= shrink; }
+  return { map: out, total, rootId, kids };
 }
-function radius(retained, total, isRoot) {
-  if (isRoot) return 26;
-  return Math.max(3, Math.min(60, 60 * Math.pow(retained / Math.max(total, 1), 0.4)));
+
+// ---- growth ----------------------------------------------------------------
+const GROW_WIN = 60;   // seconds
+function record(f, now) {
+  for (const n of f.nodes || []) {
+    let h = hist.get(n.id);
+    if (!h) hist.set(n.id, (h = []));
+    if (h.length && now - h[h.length - 1][0] < 0.25) continue;
+    h.push([now, n.retained]);
+    while (h.length > 2 && now - h[0][0] > GROW_WIN * 2) h.shift();
+    growCache.set(n.id, computeGrowth(n.id));
+  }
+}
+// Bytes per second over the window (least squares), or null.
+const growCache = new Map();   // id -> [rate, steady], until the next frame
+function growth(id) { return (growCache.get(id) || [null])[0]; }
+function computeGrowth(id) {
+  const h = hist.get(id);
+  if (!h || h.length < 6) return [null, false];
+  const now = h[h.length - 1][0];
+  const pts = h.filter((p) => now - p[0] <= GROW_WIN);
+  if (pts.length < 6 || now - pts[0][0] < 4) return [null, false];
+  let sx = 0, sy = 0, sxx = 0, sxy = 0;
+  const t0 = pts[0][0];
+  for (const [t, v] of pts) { const x = t - t0; sx += x; sy += v; sxx += x * x; sxy += x * v; }
+  const n = pts.length, den = n * sxx - sx * sx;
+  const g = den > 0 ? (n * sxy - sx * sy) / den : null;
+  // Steady: up in at least 3 of 4 quarters of the window (a one-off jump,
+  // like a new dominator tree, is not a leak).
+  let up = 0;
+  for (let q = 0; q < 4; q++) {
+    const a = pts[Math.floor(q * (n - 1) / 4)], b = pts[Math.floor((q + 1) * (n - 1) / 4)];
+    if (b[1] > a[1]) up++;
+  }
+  return [g, up >= 3];
+}
+function isGrowing(id, n) {
+  const c = growCache.get(id);
+  if (!c || !c[1]) return 0;
+  const g = c[0];
+  return g != null && g * 60 > Math.max(64 * 1024, (n ? n.retained : 0) * 0.01) ? g : 0;
 }
 
 // ---- polling ---------------------------------------------------------------
-let lastRound = -1, inflight = false;
+let lastKey = "", inflight = false, lastOk = 0;
 async function poll() {
   if (inflight) return;
   inflight = true;
+  const g0 = gen;
   try {
     const cur = view[view.length - 1];
-    const f = cur ? await api("/api/subtree/" + cur.addr) : await api("/api/frame");
-    const top = await (cur ? api("/api/frame") : Promise.resolve(f));
+    const t = await api("/api/frame");
+    const f = cur ? await api("/api/subtree/" + cur.addr) : t;
+    if (g0 !== gen) return;                   // zoomed meanwhile: drop it
+    const now = performance.now() / 1000;
+    lastOk = performance.now();
     $("dot").className = "on";
-    $("livetxt").textContent = REPLAY ? "replay of a recorded session" : "live";
-    if (f.round !== lastRound || !frame) {
-      lastRound = f.round;
-      prev = frame; prevLayout = layout; frame = f; frameAt = performance.now();
-      const L = computeLayout(f.nodes || []);
-      layout = L.map; frame._total = L.total; frame._root = L.rootId;
-      stats(top);
+    $("livetxt").textContent = REPLAY ? "replay" : "live · round " + t.round;
+    if (t.round !== (topF && topF.round)) { record(t, now); topF = t; stats(t); growingPanel(); }
+    if (cur && f !== t) record(f, now);
+    const key = g0 + ":" + f.round + ":" + (f.dom_round ?? "");
+    if (key !== lastKey || !frame) {
+      lastKey = key;
+      setFrame(f);
     }
   } catch (e) {
-    $("dot").className = ""; $("livetxt").textContent = "disconnected: " + e.message;
+    if (g0 !== gen) return;
+    if (view.length && /no such object|newer than/.test(e.message)) {
+      banner(`“${view[view.length - 1].label}” is gone (freed) — back to its parent`, 3000);
+      zoomTo(view.length - 1);
+    } else { $("dot").className = ""; $("livetxt").textContent = "disconnected: " + e.message; }
   } finally { inflight = false; }
+}
+function setFrame(f) {
+  // Where everything is drawn now, so the new layout animates from there;
+  // new nodes grow out of their parent.
+  const pos = new Map();
+  if (L) for (const [id] of L.map) { const p = posOf(id); if (p) pos.set(id, p); }
+  prevPos = pos;
+  frame = f; frameAt = performance.now(); loading = 0;
+  L = computeLayout(f.nodes || []);
+  legend();
+  if (selected && L.map.has(selected) && hover == null) drawTipFor(null);
 }
 function stats(f) {
   if (!f || !f.objects) return;
   $("s-objects").textContent = count(f.objects);
-  $("s-dirty").textContent = `${(f.dirty_pages || 0).toLocaleString()} (${(100 * f.dirty_pages / Math.max(f.heap_pages, 1)).toFixed(2)}%)`;
+  const root = (f.nodes || []).find((n) => n.id === "root");
+  $("s-heap").textContent = root ? human(root.retained) : "–";
+  $("s-dirty").textContent = `${(100 * f.dirty_pages / Math.max(f.heap_pages, 1)).toFixed(1)}%`;
+  $("s-dirty2").textContent = `${count(f.dirty_pages || 0)} heap pages changed`;
   $("s-reread").textContent = count(f.reparsed);
-  $("s-addfree").textContent = `+${count(f.added)} / −${count(f.freed)}`;
-  $("s-bytes").textContent = human(f.bytes_read);
-  $("s-round").textContent = `${f.round} · ${Math.round(f.round_ms)} ms`;
+  $("s-addfree").textContent = `+${count(f.added)} −${count(f.freed)}`;
+  $("s-round").textContent = `${f.round} · ${f.round_ms >= 1000 ? (f.round_ms / 1000).toFixed(1) + " s" : Math.round(f.round_ms) + " ms"}`;
   const age = f.round - f.dom_round;
-  $("s-dom").textContent = `retained sizes: dominator tree of round ${f.dom_round}` + (age ? ` (${age} rounds ago), plus bytes added/freed since` : "");
-  $("sub").textContent = f.detect ? `change detection: ${f.detect} · round every ${f.interval_s}s` : "";
+  $("s-dom").textContent = (f.detect ? `Change detection: ${f.detect}, a round every ${f.interval_s} s. ` : "") +
+    `Retained sizes from the dominator tree of round ${f.dom_round}` + (age ? ` (${age} rounds ago) plus what was added/freed since.` : ".");
+}
+function growingPanel() {
+  const rows = [];
+  const nodes = new Map((topF.nodes || []).map((n) => [n.id, n]));
+  for (const [id, n] of nodes) {
+    if (id === "root") continue;
+    const g = isGrowing(id, n);
+    if (!(g > 0)) continue;
+    rows.push({ id, n, g });
+  }
+  // A node whose growth is mostly one child's: show the child instead.
+  const byParent = new Map();
+  for (const r of rows) if (r.n.parent) byParent.set(r.n.parent, (byParent.get(r.n.parent) || 0) + r.g);
+  const shown = rows.filter((r) => !(byParent.get(r.id) >= 0.6 * r.g)).sort((a, b) => b.g - a.g).slice(0, 6);
+  $("grow-win").textContent = `last ${GROW_WIN} s`;
+  const el = $("growing");
+  if (!shown.length) { el.innerHTML = '<span class="empty">nothing is growing steadily</span>'; el.className = ""; return; }
+  el.className = "";
+  el.innerHTML = shown.map((r) => {
+    const h = (hist.get(r.id) || []).slice(-120).map((p) => p[1]);
+    const nm = nodeName(r.id, r.n), parent = r.n.parent && r.n.parent !== "root" ? findNode(r.n.parent) : null;
+    return `<div class="grow" data-id="${esc(r.id)}" title="${esc(nm)}: ${human(r.n.retained)}, growing ${rate(r.g)}">` +
+      `<div class="nm"><div>${tyDot(r.n.type_name)}<b>${esc(nm)}</b></div><div class="ty">${human(r.n.retained)}${parent ? " · in " + esc(nodeName(r.n.parent, parent)) : ""}</div></div>` +
+      `<div class="rate">${rate(r.g)}${spark(h, 70, 18, "#ff9f43")}</div></div>`;
+  }).join("");
+  el.querySelectorAll(".grow").forEach((d) => d.onclick = () => {
+    const id = d.dataset.id;
+    if (!L || !L.map.has(id)) { if (view.length) zoomTo(0); }
+    select(id);
+  });
 }
 async function pollThreads() {
   try {
     const t = await api("/api/threads");
     const el = $("threads");
     if (!t.threads || !t.threads.length) { el.innerHTML = '<span class="empty">no threads</span>'; return; }
-    el.innerHTML = t.threads.map((th) => `<div class="thread"><div class="ty">thread ${th.tid}</div>` +
-      th.frames.slice(0, 8).map((f, i) => `<div class="frame">${i ? "" : "▶ "}<b>${esc(f.function || "?")}</b> ${esc((f.file || "").split("/").pop())}:${f.line ?? "?"}${f.opcode != null ? ` · op ${f.opcode}` : ""}</div>`).join("") + "</div>").join("");
+    el.className = "";
+    el.innerHTML = t.threads.map((th) => {
+      const fr = th.frames || [];
+      return `<div class="thread"><div class="th"><span>thread ${th.tid}</span><span>${fr.length} frames</span></div>` +
+        fr.slice(0, 6).map((f, i) => `<div class="frame${i ? "" : " top"}" title="${esc(f.file)}:${f.line ?? "?"} · ${esc(opname(f.opcode))}">` +
+          `<b>${esc(f.function || "?")}</b>${i === 0 && f.opcode != null ? `<span class="op">${esc(opname(f.opcode))}</span>` : ""} ${esc((f.file || "").split("/").pop())}:${f.line ?? "?"}</div>`).join("") +
+        (fr.length > 6 ? `<div class="frame dim2">… ${fr.length - 6} more</div>` : "") + "</div>";
+    }).join("");
   } catch (e) { /* keep the last */ }
+}
+async function pollTypes() {
+  try {
+    const t = await api("/api/types");
+    const m = new Map(t.types.map((x) => [x.type, [x.count, x.bytes]]));
+    typeHist.push({ t: performance.now() / 1000, m, objects: t.objects, bytes: t.bytes });
+    while (typeHist.length > 2 && typeHist[typeHist.length - 1].t - typeHist[0].t > GROW_WIN) typeHist.shift();
+    if (!selected) idlePanel();
+  } catch (e) { /* older server, or replay */ }
 }
 
 // ---- drawing ---------------------------------------------------------------
+function posOf(id) {
+  if (!L) return null;
+  const a = L.map.get(id); if (!a) return null;
+  const u = Math.min(1, (performance.now() - frameAt) / 500), e = u * u * (3 - 2 * u);
+  let b = prevPos.get(id);
+  if (!b) { // grow out of the parent
+    const p = a.node.parent && prevPos.get(a.node.parent);
+    b = p ? { x: p.x, y: p.y, r: 0 } : { x: a.x * 0.85, y: a.y * 0.85, r: 0 };
+  }
+  return { x: b.x + (a.x - b.x) * e, y: b.y + (a.y - b.y) * e, r: b.r + (a.r - b.r) * e };
+}
+const CY = () => H / 2 - 22;   // a little above the middle: the legend sits below
+const screen = (p) => [W / 2 + pan.x + p.x * pan.k, CY() + pan.y + p.y * pan.k];
+const textW = new Map();
+function tw(s, font) {
+  const k = font + "|" + s;
+  let w = textW.get(k);
+  if (w === undefined) { ctx.font = font; w = ctx.measureText(s).width; if (textW.size > 5000) textW.clear(); textW.set(k, w); }
+  return w;
+}
+function ellipsize(s, font, max) {
+  if (tw(s, font) <= max) return s;
+  let lo = 0, hi = s.length;
+  while (lo < hi) { const m = (lo + hi + 1) >> 1; if (tw(s.slice(0, m) + "…", font) <= max) lo = m; else hi = m - 1; }
+  return s.slice(0, lo) + "…";
+}
+function ancestors(id) {
+  const s = new Set();
+  while (id && L && L.map.has(id)) { s.add(id); id = L.map.get(id).node.parent; }
+  return s;
+}
+const F1 = "600 12.5px Inter, system-ui, sans-serif", F2 = "11px Inter, system-ui, sans-serif", FIN = "700 12px Inter, system-ui, sans-serif";
+// A node by id in the picture, or else in the whole-heap frame.
+function findNode(id) {
+  if (L && L.map.has(id)) return L.map.get(id).node;
+  return topF && (topF.nodes || []).find((n) => n.id === id) || null;
+}
+function nodeName(id, n) {
+  if (L && id === L.rootId) return view.length ? view[view.length - 1].label : "heap";
+  if (id === "root") return "heap";
+  if (id.includes(":")) return `${count(n.count)} × ${shortType(n.type_name)}`;
+  if (n.sample && !n.label) return shortType(n.type_name);
+  return n.label || shortType(n.type_name);
+}
 function draw() {
   requestAnimationFrame(draw);
+  const t0 = performance.now();
+  try { drawFrame(); } finally { draw.ms = 0.95 * (draw.ms || 0) + 0.05 * (performance.now() - t0); }
+}
+function drawFrame() {
   ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
-  ctx.fillStyle = "#0e1117"; ctx.fillRect(0, 0, W, H);
-  if (!frame) return;
-  const u = Math.min(1, (performance.now() - frameAt) / 450), ease = u * u * (3 - 2 * u);
-  const fade = Math.exp(-(performance.now() - frameAt) / 500);
-  const cx = W / 2 + pan.x, cy = H / 2 + pan.y, k = pan.k;
-  const total = frame._total;
-  const P = (id) => {
-    const a = layout.get(id); if (!a) return null;
-    const b = prevLayout.get(id);
-    const x = b ? b.x + (a.x - b.x) * ease : a.x, y = b ? b.y + (a.y - b.y) * ease : a.y;
-    return [cx + x * k, cy + y * k];
-  };
-  ctx.lineWidth = 1;
-  for (const [id, a] of layout) {
-    const n = a.node; if (!n.parent || !layout.has(n.parent)) continue;
-    const p = P(n.parent), q = P(id);
-    ctx.strokeStyle = "rgba(90,100,118,0.7)"; ctx.beginPath(); ctx.moveTo(p[0], p[1]); ctx.lineTo(q[0], q[1]); ctx.stroke();
+  ctx.clearRect(0, 0, W, H);
+  if (!frame || !L) {
+    draw.circles = [];
+    ctx.fillStyle = "#8a93a3"; ctx.font = "14px Inter, sans-serif"; ctx.textAlign = "center";
+    ctx.fillText(lastOk ? "loading…" : "waiting for the watcher (the first full walk takes a few seconds)…", W / 2, H / 2);
+    ctx.textAlign = "left";
+    return;
   }
-  const ids = [...layout.keys()].sort((a, b) => layout.get(b).node.retained - layout.get(a).node.retained);
-  const maxRead = Math.max(1, ...ids.map((i) => layout.get(i).node.reread || 0));
+  const now = performance.now();
+  const age = now - frameAt, fade = Math.exp(-age / 600);
+  const k = pan.k, rk = Math.sqrt(k);
+  const S = new Map();
+  for (const [id] of L.map) { const p = posOf(id); const [x, y] = screen(p); S.set(id, { x, y, r: p.r * rk }); }
+  if (loading) ctx.globalAlpha = 0.25;
+  const focus = loading ? null : hover || (selected && selected !== L.rootId && L.map.has(selected) ? selected : null);
+  const hiPath = focus ? ancestors(focus) : null;
+
+  // Lines.
+  for (const [id, a] of L.map) {
+    const n = a.node; if (!n.parent || !S.has(n.parent)) continue;
+    const p = S.get(n.parent), q = S.get(id);
+    const share = Math.max(0, n.retained) / L.total;
+    const on = hiPath && hiPath.has(id);
+    ctx.strokeStyle = on ? "rgba(200,215,240,0.85)" : "rgba(110,122,142,0.42)";
+    ctx.lineWidth = (on ? 1.2 : 0.7) + 5 * Math.sqrt(share);
+    ctx.beginPath(); ctx.moveTo(p.x, p.y); ctx.lineTo(q.x, q.y); ctx.stroke();
+  }
+  // Bubbles: big first, so small ones stay clickable on top.
+  const ids = [...L.map.keys()].sort((a, b) => S.get(b).r - S.get(a).r);
+  let maxRead = 1;
+  for (const id of ids) maxRead = Math.max(maxRead, L.map.get(id).node.reread || 0);
   const circles = [];
   for (const id of ids) {
-    const n = layout.get(id).node, [x, y] = P(id);
-    const r = radius(n.retained, total, id === frame._root) * Math.sqrt(k);
-    const agg = id.includes(":");
+    const n = L.map.get(id).node, { x, y, r } = S.get(id);
+    if (x + r < -40 || x - r > W + 40 || y + r < -40 || y - r > H + 40) continue;
+    const isRoot = id === L.rootId, agg = id.includes(":");
     if (n.reread > 0) {
-      const g = (0.35 + 0.65 * Math.log1p(n.reread) / Math.log1p(maxRead)) * fade;
-      ctx.fillStyle = rgba([255, 210, 90], 0.35 * g); ctx.beginPath(); ctx.arc(x, y, r + 6 + 10 * g, 0, 7); ctx.fill();
+      const g = (0.35 + 0.65 * Math.log1p(n.reread) / Math.log1p(maxRead)) * (0.35 + 0.65 * fade);
+      // Two soft discs: much cheaper than a gradient with 160 nodes.
+      ctx.fillStyle = rgba([255, 210, 90], 0.16 * g); ctx.beginPath(); ctx.arc(x, y, r + 5 + 12 * g, 0, 7); ctx.fill();
+      ctx.fillStyle = rgba([255, 210, 90], 0.22 * g); ctx.beginPath(); ctx.arc(x, y, r + 3 + 5 * g, 0, 7); ctx.fill();
     }
-    if (n.added > 0) { ctx.strokeStyle = rgba([80, 220, 120], fade); ctx.lineWidth = 3; ctx.beginPath(); ctx.arc(x, y, r + 4 + 12 * (1 - fade), 0, 7); ctx.stroke(); }
-    if (n.freed > 0) { ctx.strokeStyle = rgba([255, 90, 90], fade); ctx.lineWidth = 3; ctx.beginPath(); ctx.arc(x, y, r + 9 + 12 * (1 - fade), 0, 7); ctx.stroke(); }
-    const c = id === frame._root ? [200, 200, 210] : typeColor(n.type_name);
-    ctx.fillStyle = rgba(c, agg ? 0.6 : 0.92); ctx.beginPath(); ctx.arc(x, y, r, 0, 7); ctx.fill();
-    ctx.lineWidth = selected && selected.id === id ? 3 : 1;
-    ctx.strokeStyle = selected && selected.id === id ? "#fff" : (hover === id ? "rgba(255,255,255,.8)" : "rgba(255,255,255,.25)");
-    ctx.stroke();
+    if (n.added > 0) { ctx.strokeStyle = rgba([80, 220, 120], 0.25 + 0.75 * fade); ctx.lineWidth = 2.5; ctx.beginPath(); ctx.arc(x, y, r + 3 + 9 * (1 - fade), 0, 7); ctx.stroke(); }
+    if (n.freed > 0) { ctx.strokeStyle = rgba([255, 90, 90], 0.25 + 0.75 * fade); ctx.lineWidth = 2.5; ctx.beginPath(); ctx.arc(x, y, r + 6 + 9 * (1 - fade), 0, 7); ctx.stroke(); }
+    const c = isRoot ? [200, 205, 215] : typeColor(n.type_name);
+    const dim = hiPath && !hiPath.has(id) && !(focus && n.parent === focus) ? 0.45 : 1;
+    if (agg) { // a stack of many objects
+      const o = Math.max(2, r * 0.09);
+      ctx.fillStyle = rgba(c, 0.22 * dim); ctx.beginPath(); ctx.arc(x + 2 * o, y - 2 * o, r, 0, 7); ctx.fill();
+      ctx.fillStyle = rgba(c, 0.4 * dim); ctx.beginPath(); ctx.arc(x + o, y - o, r, 0, 7); ctx.fill();
+    }
+    ctx.fillStyle = isRoot ? "#1b2230" : rgba(c, (agg ? 0.75 : 0.92) * dim);
+    ctx.beginPath(); ctx.arc(x, y, r, 0, 7); ctx.fill();
+    const sel = selected === id;
+    ctx.setLineDash(agg ? [4, 3] : []);
+    ctx.lineWidth = sel ? 3 : isRoot ? 2 : 1;
+    ctx.strokeStyle = sel ? "#ffffff" : hover === id ? "rgba(255,255,255,.85)" : isRoot ? "rgba(200,205,215,.7)" : agg ? rgba(c, 0.9) : "rgba(255,255,255,.22)";
+    ctx.stroke(); ctx.setLineDash([]);
+    if (sel) { ctx.strokeStyle = "rgba(255,255,255,.35)"; ctx.lineWidth = 1; ctx.beginPath(); ctx.arc(x, y, r + 5, 0, 7); ctx.stroke(); }
     circles.push({ id, x, y, r });
   }
-  draw.circles = circles;
-  // labels: named first, then by size, skipping overlaps
-  const placed = [];
-  const order = ids.slice().sort((a, b) => {
-    const na = layout.get(a).node, nb = layout.get(b).node;
-    const sa = !!(na.label && !a.includes(":")), sb = !!(nb.label && !b.includes(":"));
-    return sa !== sb ? (sb ? 1 : -1) : nb.retained - na.retained;
-  });
+  draw.circles = loading ? [] : circles;
+  if (!loading) drawLabels(S, focus, fade);
+  if (!loading) {
+    const st = [...L.map.values()].filter((a) => a.node.id.includes(":") && (L.kids.get(a.node.id) || []).length);
+    if (st.length) {
+      const a = st.sort((x, y) => y.node.retained - x.node.retained)[0].node, k = L.kids.get(a.id).length;
+      ctx.textAlign = "center"; ctx.font = F2; ctx.fillStyle = "#8a93a3";
+      ctx.fillText(`${k} largest of ${full(a.count)} ${shortType(a.type_name)} shown around the stack · click the stack to list them all`, W / 2, 10);
+      ctx.textAlign = "left";
+    }
+  }
+  ctx.globalAlpha = 1;
+  if (loading) {
+    const sec = (now - loading) / 1000;
+    ctx.fillStyle = "#c9d1de"; ctx.font = "600 14px Inter, sans-serif"; ctx.textAlign = "center";
+    ctx.fillText(`opening ${view.length ? view[view.length - 1].label : "the heap"}…`, W / 2, H / 2 - 8);
+    ctx.font = F2; ctx.fillStyle = "#8a93a3";
+    ctx.fillText(sec > 1.5 ? `the watcher answers between rounds (${sec.toFixed(0)} s)` : "", W / 2, H / 2 + 14);
+    ctx.textAlign = "left";
+  }
+}
+// Labels: inside big bubbles; beside the rest, on the side away from the
+// centre, skipping any that would overlap a bubble or another label.
+function drawLabels(S, focus, fade) {
+  const boxes = [];
+  const hitsCircle = (b, self) => {
+    for (const c of draw.circles) {
+      if (c.id === self) continue;
+      const nx = Math.max(b[0], Math.min(c.x, b[2])), ny = Math.max(b[1], Math.min(c.y, b[3]));
+      const cr = c.id.includes(":") ? c.r * 1.2 + 2 : c.r + 1;
+      if ((nx - c.x) ** 2 + (ny - c.y) ** 2 < cr * cr) return true;
+    }
+    return false;
+  };
+  const free = (b, self) => b[0] >= 2 && b[2] <= W - 2 && b[1] >= 2 && b[3] <= H - 2 &&
+    !boxes.some((o) => !(b[2] < o[0] || b[0] > o[2] || b[3] < o[1] || b[1] > o[3])) && !hitsCircle(b, self);
+  const prio = (id) => {
+    const n = L.map.get(id).node;
+    if (id === focus || id === selected) return 1e18;
+    if (focus && n.parent === focus) return 1e17 + n.retained;
+    if (id === L.rootId) return 1e16;
+    return (n.sample ? 0 : n.label && !id.includes(":") ? 2e15 : 1e15) + n.retained;
+  };
+  const drawn = new Set(draw.circles.map((c) => c.id));
+  const order = [...drawn].sort((a, b) => prio(b) - prio(a));
   ctx.textBaseline = "top";
   for (const id of order) {
-    const n = layout.get(id).node, [x, y] = P(id);
-    const r = radius(n.retained, total, id === frame._root) * Math.sqrt(k);
-    if (id === frame._root) {
-      ctx.fillStyle = "#141820"; ctx.font = "600 11px Inter, sans-serif"; ctx.textAlign = "center";
-      ctx.fillText(view.length ? "view" : "heap", x, y - 12); ctx.fillText(human(n.retained), x, y + 1); ctx.textAlign = "left";
-      placed.push([x - 30, y - 30, x + 30, y + 30]); continue;
+    const n = L.map.get(id).node, { x, y, r } = S.get(id);
+    const name = nodeName(id, n);
+    const g = isGrowing(id, n);
+    const shownKids = id.includes(":") ? (L.kids.get(id) || []).length : 0;
+    const line2 = human(n.retained) + (shownKids ? ` · largest ${shownKids} shown` : id.includes(":") || id === L.rootId || n.sample ? "" : " · " + shortType(n.type_name));
+    // Inside, when it fits.
+    const gs = g > 0 ? "▲ " + rate(g) : "", FG = "700 10.5px Inter, sans-serif";
+    if (r >= 28 && id !== L.rootId && tw(gs, FG) <= r * 1.8) {
+      const nm = ellipsize(name, FIN, r * 1.85);
+      if (nm === name || nm.length >= 9) {
+        ctx.textAlign = "center";
+        const y0 = gs ? y - 17 : y - 11;
+        ctx.fillStyle = "#0b0e13"; ctx.font = FIN; ctx.fillText(nm, x, y0);
+        ctx.font = F2; ctx.fillStyle = "rgba(11,14,19,.75)";
+        ctx.fillText(ellipsize(human(n.retained), F2, r * 1.7), x, y0 + 15);
+        if (gs) { ctx.fillStyle = "#6a2f00"; ctx.font = FG; ctx.fillText(gs, x, y0 + 29); }
+        ctx.textAlign = "left";
+        boxes.push([x - r * 0.8, y - 14, x + r * 0.8, y + 28]);
+        continue;
+      }
     }
-    if (r < 7 && !(n.label && !id.includes(":"))) continue;
-    const name = (n.label || n.type_name).slice(0, 40);
-    const line2 = human(n.retained) + (id.includes(":") ? "" : " · " + n.type_name);
-    ctx.font = "600 13px Inter, sans-serif";
-    const w = Math.max(ctx.measureText(name).width, ctx.measureText(line2).width + 40);
-    const bx = [x + r + 5, y - 10, x + r + 5 + w, y + 22];
-    if (placed.some((b) => !(bx[2] < b[0] || bx[0] > b[2] || bx[3] < b[1] || bx[1] > b[3]))) continue;
-    placed.push(bx);
-    ctx.fillStyle = "#e6e9f0"; ctx.fillText(name, bx[0], bx[1]);
-    ctx.font = "11.5px Inter, sans-serif"; ctx.fillStyle = "#828a98"; ctx.fillText(line2, bx[0], bx[1] + 16);
-    let ax = bx[0] + ctx.measureText(line2).width + 6;
-    if (n.added) { ctx.fillStyle = rgba([80, 220, 120], Math.max(fade, 0.4)); const s = "+" + count(n.added); ctx.fillText(s, ax, bx[1] + 16); ax += ctx.measureText(s).width + 5; }
-    if (n.freed) { ctx.fillStyle = rgba([255, 90, 90], Math.max(fade, 0.4)); ctx.fillText("−" + count(n.freed), ax, bx[1] + 16); }
+    const important = prio(id) >= 1e16;
+    if (!important && r < 4 && !(n.label && !id.includes(":"))) continue;
+    const nm = ellipsize(name, F1, important ? 260 : 170);
+    const extra = (g > 0 ? "  ▲ " + rate(g) : "");
+    const w = Math.max(tw(nm, F1), tw(line2 + extra, F2)) + 2, h = 29;
+    const a = L.map.get(id).a ?? 0, right = Math.cos(a) >= -0.05 || id === L.rootId;
+    const gap = r + 5 + (n.added || n.freed ? 8 : 0);
+    const cands = right
+      ? [[x + gap, y - h / 2], [x - w / 2, y + gap - 2], [x - w / 2, y - gap - h + 2], [x - gap - w, y - h / 2]]
+      : [[x - gap - w, y - h / 2], [x - w / 2, y + gap - 2], [x - w / 2, y - gap - h + 2], [x + gap, y - h / 2]];
+    let at = null;
+    for (const [bx, by] of cands) { const b = [bx, by, bx + w, by + h]; if (free(b, id)) { at = b; break; } }
+    if (!at && (id === focus || id === selected || id === L.rootId)) at = [cands[0][0], cands[0][1], cands[0][0] + w, cands[0][1] + h];
+    if (!at) continue;
+    boxes.push(at);
+    if (important && (id === focus || id === selected)) {
+      ctx.fillStyle = "rgba(13,16,22,.8)"; ctx.fillRect(at[0] - 3, at[1] - 2, w + 6, h + 3);
+    }
+    ctx.font = F1; ctx.fillStyle = n.sample ? "#c9d1de" : "#e6e9f0"; ctx.fillText(nm, at[0], at[1]);
+    ctx.font = F2; ctx.fillStyle = "#8a93a3"; ctx.fillText(line2, at[0], at[1] + 16);
+    let ax = at[0] + tw(line2, F2) + 6;
+    if (g > 0) { ctx.fillStyle = "#ff9f43"; ctx.font = "700 11px Inter, sans-serif"; const s = "▲ " + rate(g); ctx.fillText(s, ax, at[1] + 16); ax += tw(s, "700 11px Inter, sans-serif") + 6; }
+    else {
+      ctx.font = F2;
+      if (n.added) { ctx.fillStyle = rgba([80, 220, 120], Math.max(fade, 0.5)); const s = "+" + count(n.added); ctx.fillText(s, ax, at[1] + 16); ax += tw(s, F2) + 5; }
+      if (n.freed) { ctx.fillStyle = rgba([255, 90, 90], Math.max(fade, 0.5)); ctx.fillText("−" + count(n.freed), ax, at[1] + 16); }
+    }
   }
 }
 function hit(mx, my) {
   const cs = draw.circles || [];
-  for (let i = cs.length - 1; i >= 0; i--) { const c = cs[i]; if ((mx - c.x) ** 2 + (my - c.y) ** 2 <= (c.r + 3) ** 2) return c.id; }
+  for (let i = cs.length - 1; i >= 0; i--) { const c = cs[i]; if ((mx - c.x) ** 2 + (my - c.y) ** 2 <= (Math.max(c.r, 5) + 2) ** 2) return c.id; }
   return null;
+}
+function legend() {
+  const tys = new Map();
+  for (const [id, a] of L.map) if (id !== L.rootId) tys.set(a.node.type_name, (tys.get(a.node.type_name) || 0) + a.node.retained);
+  const top6 = [...tys].sort((a, b) => b[1] - a[1]).slice(0, 7);
+  $("legend").innerHTML = `<div class="l1">${top6.map(([t]) => `<span>${tyDot(t)}${esc(shortType(t))}</span>`).join("")}</div>` +
+    `<div class="l2"><span><svg width="14" height="14"><circle cx="7" cy="7" r="6" fill="#ffd25a" opacity=".5"/></svg>re-read</span>` +
+    `<span><svg width="14" height="14"><circle cx="7" cy="7" r="5" fill="none" stroke="#50dc78" stroke-width="2"/></svg>added</span>` +
+    `<span><svg width="14" height="14"><circle cx="7" cy="7" r="5" fill="none" stroke="#ff5a5a" stroke-width="2"/></svg>freed</span>` +
+    `<span><svg width="16" height="14"><circle cx="10" cy="5" r="4.5" fill="#8a93a3" opacity=".35"/><circle cx="7" cy="8" r="4.5" fill="#8a93a3" opacity=".8" stroke="#8a93a3" stroke-dasharray="2 1.5"/></svg>many small objects</span>` +
+    `<span style="color:#ff9f43">▲ growing</span><span class="dim2">size = bytes kept alive</span></div>`;
+}
+
+// ---- tooltip ---------------------------------------------------------------
+function drawTipFor(id, mx, my) {
+  const tip = $("tip");
+  if (!id || !L || !L.map.has(id)) { tip.style.display = "none"; return; }
+  const n = L.map.get(id).node, agg = id.includes(":");
+  const g = growth(id);
+  const h = (hist.get(id) || []).slice(-120).map((p) => p[1]);
+  const share = 100 * n.retained / L.total;
+  const parent = n.parent && L.map.get(n.parent);
+  tip.innerHTML =
+    `<div class="t">${tyDot(n.type_name)}${esc(nodeName(id, n))}</div>` +
+    `<div class="ty" style="margin-bottom:5px">${agg ? `${full(n.count)} ${esc(n.type_name)} objects, too small to draw one by one` : esc(n.type_name) + (id !== L.rootId && id !== "root" ? ` · <span class="mono">${esc(id)}</span>` : "")}</div>` +
+    `<div class="row"><span>keeps alive</span><b>${human(n.retained)} · ${count(n.count)} obj</b></div>` +
+    (agg ? `<div class="row"><span>average each</span><b>${human(n.retained / Math.max(n.count, 1))}</b></div>` : "") +
+    (id !== L.rootId ? `<div class="row"><span>share of ${view.length ? "this view" : "the heap"}</span><b>${share < 0.1 ? share.toFixed(3) : share.toFixed(1)}%</b></div>` : "") +
+    (parent ? `<div class="row"><span>held by</span><b>${esc(ellipsize(nodeName(n.parent, parent.node), F2, 150))}</b></div>` : "") +
+    `<div class="row"><span>this round</span><b>${count(n.reread)} re-read · <span style="color:var(--add)">+${count(n.added)}</span> · <span style="color:var(--free)">−${count(n.freed)}</span></b></div>` +
+    (h.length > 3 ? `<div class="row" style="margin-top:4px"><span>${spark(h, 120, 22, g > 0 ? "#ff9f43" : "#5aa2ff")}</span><b class="${g > 0 ? "up" : ""}">${g != null ? rate(g) : ""}</b></div>` : "") +
+    `<div class="foot">${agg ? "click: list them" : "click: inspect · double-click: zoom in"}</div>`;
+  tip.style.display = "block";
+  const tr = tip.getBoundingClientRect();
+  let x = mx + 16, y = my + 12;
+  if (x + tr.width > W - 6) x = mx - tr.width - 16;
+  if (y + tr.height > H - 6) y = Math.max(6, H - tr.height - 6);
+  tip.style.left = x + "px"; tip.style.top = y + "px";
 }
 
 // ---- interaction -----------------------------------------------------------
@@ -326,117 +834,336 @@ canvas.addEventListener("mousemove", (e) => {
   if (drag && (Math.abs(e.clientX - drag.x) + Math.abs(e.clientY - drag.y) > 3)) {
     drag.moved = true; pan.x = drag.px + e.clientX - drag.x; pan.y = drag.py + e.clientY - drag.y;
   }
-  hover = hit(mx, my);
-  const tip = $("tip");
-  if (hover && layout.has(hover)) {
-    const n = layout.get(hover).node;
-    tip.style.display = "block"; tip.style.left = mx + 14 + "px"; tip.style.top = my + 10 + "px";
-    tip.innerHTML = `<b>${esc(n.label || n.type_name)}</b> <span class="ty">${esc(n.type_name)}</span><br>` +
-      `retains ${human(n.retained)} in ${count(n.count)} objects<br>` +
-      `<span class="ty">last round:</span> ${count(n.reread)} re-read · <span style="color:var(--add)">+${count(n.added)}</span> · <span style="color:var(--free)">−${count(n.freed)}</span>`;
-  } else tip.style.display = "none";
+  hover = drag && drag.moved ? null : hit(mx, my);
+  canvas.classList.toggle("pointer", !!hover);
+  drawTipFor(hover, mx, my);
 });
+canvas.addEventListener("mouseleave", () => { hover = null; drawTipFor(null); });
+function zoomBy(f, mx = 0, my = 0) {
+  const k2 = Math.max(0.3, Math.min(10, pan.k * f)), s = k2 / pan.k;
+  pan.x = mx - (mx - pan.x) * s; pan.y = my - (my - pan.y) * s; pan.k = k2;
+}
 canvas.addEventListener("wheel", (e) => {
   e.preventDefault();
-  const r = canvas.getBoundingClientRect(), mx = e.clientX - r.left - W / 2, my = e.clientY - r.top - H / 2;
-  const f = Math.exp(-e.deltaY * 0.0015), k2 = Math.max(0.3, Math.min(8, pan.k * f)), s = k2 / pan.k;
-  pan.x = mx - (mx - pan.x) * s; pan.y = my - (my - pan.y) * s; pan.k = k2;
+  const r = canvas.getBoundingClientRect();
+  zoomBy(Math.exp(-e.deltaY * 0.0015), e.clientX - r.left - W / 2, e.clientY - r.top - CY());
 }, { passive: false });
 canvas.addEventListener("click", (e) => {
   if (drag && drag.moved) return;
   const r = canvas.getBoundingClientRect(), id = hit(e.clientX - r.left, e.clientY - r.top);
-  if (id) select(id);
+  canvas.focus();
+  if (id) select(id); else if (selected) select(null);
 });
 canvas.addEventListener("dblclick", (e) => {
   const r = canvas.getBoundingClientRect(), id = hit(e.clientX - r.left, e.clientY - r.top);
-  if (id && !id.includes(":") && id !== frame._root) zoomInto(id, layout.get(id).node.label || layout.get(id).node.type_name);
+  if (id) zoomNode(id);
 });
+$("zin").onclick = () => zoomBy(1.3); $("zout").onclick = () => zoomBy(1 / 1.3); $("zfit").onclick = () => (pan = { x: 0, y: 0, k: 1 });
+function zoomNode(id) {
+  if (!L || !L.map.has(id)) return;
+  const n = L.map.get(id).node;
+  if (id === L.rootId) return;
+  if (id.includes(":")) { // a stack: zoom into its parent, which lists its largest members
+    const p = n.parent;
+    if (p && p !== L.rootId && p !== "root") zoomInto(p, nodeName(p, L.map.get(p).node));
+    else select(id);
+    return;
+  }
+  zoomInto(id, nodeName(id, n));
+}
 function zoomInto(addr, label) {
-  view.push({ addr, label }); pan = { x: 0, y: 0, k: 1 }; frame = null; prevLayout = new Map(); lastRound = -1; crumbs(); poll();
+  if (view.length && view[view.length - 1].addr === addr) return;
+  view.push({ addr, label }); resetView(); if (!selected) select(addr);
+}
+function zoomTo(i) { view = view.slice(0, i); resetView(); }
+function resetView() {
+  gen++; pan = { x: 0, y: 0, k: 1 };
+  // Keep the old picture until the new one arrives, but animate from the centre.
+  lastKey = ""; loading = performance.now(); crumbs(); inflight = false; poll();
 }
 function crumbs() {
   const el = $("crumbs");
-  el.innerHTML = `<span class="chip" data-i="-1">heap</span>` + view.map((v, i) => `<span class="ty">›</span><span class="chip" data-i="${i}">${esc(v.label)}</span>`).join("");
-  el.querySelectorAll(".chip").forEach((c) => c.onclick = () => {
-    view = view.slice(0, Number(c.dataset.i) + 1); pan = { x: 0, y: 0, k: 1 }; frame = null; prevLayout = new Map(); lastRound = -1; crumbs(); poll();
-  });
+  el.innerHTML = `<span class="chip${view.length ? "" : " cur"}" data-i="0" title="the whole heap">heap</span>` +
+    view.map((v, i) => `<span class="sep">›</span><span class="chip${i === view.length - 1 ? " cur" : ""}" data-i="${i + 1}" title="${esc(v.label)} ${v.addr}">${esc(v.label)}</span>`).join("");
+  el.querySelectorAll(".chip").forEach((c) => c.onclick = () => zoomTo(Number(c.dataset.i)));
+}
+function banner(text, ms) {
+  const b = $("banner"); b.textContent = text; b.style.display = "block";
+  clearTimeout(banner.t); banner.t = setTimeout(() => (b.style.display = "none"), ms);
+}
+
+// Keyboard.
+function siblings(id) {
+  const n = L.map.get(id).node;
+  const ks = (n.parent && L.kids.get(n.parent)) || [id];
+  return ks.slice().sort((a, b) => L.map.get(a).a - L.map.get(b).a);
+}
+document.addEventListener("keydown", (e) => {
+  const inField = e.target.tagName === "INPUT";
+  if (e.key === "Escape") {
+    if ($("help").style.display === "flex") return help(false);
+    if (inField) { e.target.value = ""; e.target.blur(); hideResults(); return; }
+    if (selected) return select(null);
+    return;
+  }
+  if (inField) return;
+  if (e.key === "/" ) { e.preventDefault(); $("search").focus(); $("search").select(); return; }
+  if (e.key === "?") return help(true);
+  if (e.key === "+" || e.key === "=") return zoomBy(1.3);
+  if (e.key === "-" || e.key === "_") return zoomBy(1 / 1.3);
+  if (e.key === "0" || e.key === "f") { pan = { x: 0, y: 0, k: 1 }; return; }
+  if (e.key === "Backspace" || e.key === "u") { e.preventDefault(); if (view.length) zoomTo(view.length - 1); return; }
+  if (!L || !L.rootId) return;
+  const cur = selected && L.map.has(selected) ? selected : null;
+  if (e.key === "Enter") { if (cur) zoomNode(cur); return; }
+  const arrows = ["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"];
+  if (!arrows.includes(e.key)) return;
+  e.preventDefault();
+  if (!cur) return select(L.rootId === "root" ? ((L.kids.get(L.rootId) || []).slice().sort((a, b) => L.map.get(b).node.retained - L.map.get(a).node.retained)[0] || L.rootId) : L.rootId);
+  const n = L.map.get(cur).node;
+  if (e.key === "ArrowUp" && n.parent && L.map.has(n.parent)) return select(n.parent);
+  if (e.key === "ArrowDown") {
+    const ks = (L.kids.get(cur) || []).slice().sort((a, b) => L.map.get(b).node.retained - L.map.get(a).node.retained);
+    if (ks.length) return select(ks[0]);
+    return;
+  }
+  const sib = siblings(cur), i = sib.indexOf(cur);
+  if (sib.length > 1) select(sib[(i + (e.key === "ArrowRight" ? 1 : sib.length - 1)) % sib.length]);
+});
+
+// ---- search ----------------------------------------------------------------
+let searchSeq = 0, resItems = [], resOn = 0;
+const sInput = $("search");
+sInput.addEventListener("input", () => { clearTimeout(sInput.t); sInput.t = setTimeout(runSearch, 180); });
+sInput.addEventListener("focus", () => { if (sInput.value.trim()) runSearch(); });
+sInput.addEventListener("blur", () => setTimeout(hideResults, 200));
+sInput.addEventListener("keydown", (e) => {
+  if (e.key === "ArrowDown" || e.key === "ArrowUp") { e.preventDefault(); resOn = Math.max(0, Math.min(resItems.length - 1, resOn + (e.key === "ArrowDown" ? 1 : -1))); markRes(); }
+  if (e.key === "Enter" && resItems[resOn]) { e.preventDefault(); resItems[resOn].go(); sInput.blur(); hideResults(); }
+});
+function hideResults() { $("results").style.display = "none"; }
+function markRes() { $("results").querySelectorAll(".res").forEach((r, i) => r.classList.toggle("on", i === resOn)); }
+async function runSearch() {
+  const q = sInput.value.trim(), seq = ++searchSeq;
+  if (!q) return hideResults();
+  const ql = q.toLowerCase();
+  const local = [], seen = new Set();
+  const pool = [...(L ? [...L.map.values()].map((a) => a.node) : []), ...((topF && topF.nodes) || [])];
+  for (const n of pool) {
+    const id = n.id, nm = nodeName(id, n);
+    if (seen.has(id) || id === "root" || (L && id === L.rootId)) continue;
+    seen.add(id);
+    if (nm.toLowerCase().includes(ql) || (ql.length >= 4 && id.startsWith(ql.replace(/^0x/, "")))) local.push({ id, n, nm });
+  }
+  local.sort((a, b) => b.n.retained - a.n.retained);
+  let srv = null;
+  try { srv = await api("/api/search?q=" + encodeURIComponent(q)); } catch (e) { /* offline */ }
+  if (seq !== searchSeq) return;
+  resItems = []; const parts = [];
+  const add = (html, go) => { resItems.push({ go }); parts.push(`<div class="res" data-i="${resItems.length - 1}">${html}</div>`); };
+  if (local.length) {
+    parts.push('<div class="grp">In the picture</div>');
+    for (const r of local.slice(0, 6)) add(`${tyDot(r.n.type_name)}<b>${esc(r.nm)}</b><span class="ty">${esc(shortType(r.n.type_name))}</span><span class="r">${human(r.n.retained)}</span>`, () => { if (!(L && L.map.has(r.id)) && view.length) zoomTo(0); select(r.id); });
+  }
+  if (srv) {
+    if (srv.objects.length) { parts.push('<div class="grp">Address</div>'); for (const o of srv.objects) add(`${tyDot(o.type)}<span class="mono">${o.addr}</span><span class="ty">${esc(o.type)}</span><span class="r">${human(o.retained)}</span>`, () => select(o.addr)); }
+    if (srv.roots.length) { parts.push('<div class="grp">Roots</div>'); for (const o of srv.roots.slice(0, 6)) add(`${tyDot(o.type)}<b>${esc(o.label)}</b><span class="r">${human(o.retained)}</span>`, () => select(o.addr)); }
+    if (srv.types.length) {
+      parts.push('<div class="grp">Types</div>');
+      for (const t of srv.types) add(`${tyDot(t.type)}<b>${esc(t.type)}</b><span class="ty">${full(t.count)} object${t.count === 1 ? "" : "s"}</span><span class="r">${human(t.bytes)}</span>`, () => showType(t));
+    }
+  }
+  if (!parts.length) parts.push(`<div class="none">nothing matches “${esc(q)}”</div>`);
+  const el = $("results");
+  el.innerHTML = parts.join(""); el.style.display = "block"; resOn = 0; markRes();
+  el.querySelectorAll(".res").forEach((r) => r.onmousedown = (e) => { e.preventDefault(); resItems[Number(r.dataset.i)].go(); sInput.blur(); hideResults(); });
+}
+function showType(t) {
+  selected = "type:" + t.type; clearInterval(inspectTimer);
+  $("inspector").innerHTML = `<div class="big">${tyDot(t.type)}${esc(t.type)}</div><div class="ty">${full(t.count)} live objects · ${human(t.bytes)} own size</div>` +
+    `<h2>Largest by what they keep alive</h2>` + table(t.largest, true);
+  wire($("inspector"));
 }
 
 // ---- inspector -------------------------------------------------------------
-let inspectTimer = null, lastObj = null;
+let inspectTimer = null, lastObj = null, fieldsShown = 60, fieldFilter = "", objHist = [];
 function select(id) {
-  selected = { id };
+  if (id === selected && id) return;
+  selected = id;
   clearInterval(inspectTimer);
-  if (id === "root") { $("inspector").innerHTML = '<div class="empty">The whole heap. Pick an object.</div>'; return; }
+  lastObj = null; fieldsShown = 60; fieldFilter = ""; objHist = [];
+  if (!id) return idlePanel();
+  if (id === "root") return idlePanel();
   if (id.includes(":")) return showAggregate(id);
   inspect(id, true);
   inspectTimer = setInterval(() => inspect(id, false), 1500);
 }
-async function showAggregate(id) {
-  const [addr, ty] = [id.slice(0, id.indexOf(":")), id.slice(id.indexOf(":") + 1)];
+function idlePanel() {
   const el = $("inspector");
-  try {
-    const c = await api(`/api/children/${addr}?type=${encodeURIComponent(ty)}`);
-    el.innerHTML = `<div class="big">${count(c.total)} × ${esc(ty)}</div><div class="ty">held by ${addr}, too small to draw one by one — largest first</div>` +
-      table(c.items.map((x) => ({ ...x, label: "" })), true);
-    wire(el);
-  } catch (e) { el.innerHTML = `<div class="empty">${esc(e.message)}</div>`; }
+  const last = typeHist[typeHist.length - 1], first = typeHist[0];
+  const span = last && first ? last.t - first.t : 0;
+  let rows = "";
+  if (last) {
+    const arr = [...last.m].map(([t, [c, b]]) => {
+      const p = span > 5 && first.m.get(t);
+      return { t, c, b, dc: p ? (c - p[0]) / span * 60 : null, db: p ? (b - p[1]) / span * 60 : null };
+    });
+    const maxB = Math.max(...arr.map((x) => x.b), 1);
+    rows = arr.slice(0, 18).map((x) => `<tr class="click typerow" data-type="${esc(x.t)}"><td>${tyDot(x.t)}${esc(shortType(x.t))}<div class="bar"><i style="width:${(100 * x.b / maxB).toFixed(1)}%;background:${rgba(typeColor(x.t), 0.9)}"></i></div></td>` +
+      `<td class="num">${count(x.c)}</td><td class="num">${human(x.b)}</td>` +
+      `<td class="num ${x.db > 1024 ? "up" : x.db < -1024 ? "down" : ""}">${x.db == null ? "…" : Math.abs(x.dc) < 1 ? "·" : (x.dc > 0 ? "+" : "") + count(x.dc) + "/min"}</td></tr>`).join("");
+  }
+  el.innerHTML =
+    `<div class="big">The whole heap</div><div class="ty">${topF ? `${full(topF.objects)} objects · ${human(((topF.nodes || []).find((n) => n.id === "root") || {}).retained)} retained` : ""}</div>` +
+    `<div class="note" style="margin-top:10px">Click a bubble to inspect it, double-click to zoom into what it keeps alive, <kbd>/</kbd> to search, <kbd>?</kbd> for a legend.</div>` +
+    `<h2>Memory by type <span class="n">own sizes, live</span><span class="act ty">${span > 5 ? `change over ${Math.round(span)} s` : ""}</span></h2>` +
+    (rows ? `<table><tr><td class="ty">type</td><td class="num">objects</td><td class="num">bytes</td><td class="num">trend</td></tr>${rows}</table>` : '<div class="empty">reading…</div>');
+  el.querySelectorAll("tr[data-type]").forEach((r) => r.onclick = async () => {
+    try { const s = await api("/api/search?q=" + encodeURIComponent(r.dataset.type)); const t = s.types.find((x) => x.type === r.dataset.type); if (t) showType(t); } catch (e) { /* ignore */ }
+  });
+}
+function aggParts(id) { const i = id.indexOf(":"); return [id.slice(0, i), id.slice(i + 1)]; }
+async function showAggregate(id, more) {
+  const [addr, ty] = aggParts(id);
+  const el = $("inspector");
+  const n = findNode(id);
+  const pn = findNode(addr);
+  const parentName = addr === "root" ? "the heap's roots" : pn ? nodeName(addr, pn) : addr;
+  if (!more) el.innerHTML = `<div class="big">${n ? full(n.count) : ""} × ${esc(ty)}</div><div class="ty">held by ${esc(parentName)}</div><div class="progress"><i></i></div>`;
+  const lim = more || 100;
+  let c;
+  try { c = await api(`/api/children/${addr}?type=${encodeURIComponent(ty)}&limit=${lim}`); }
+  catch (e) { el.innerHTML += `<div class="empty">${esc(e.message)}</div>`; return; }
+  if (selected !== id) return;
+  const d = c.dist || {};
+  el.innerHTML =
+    `<div class="big">${tyDot(ty)}${full(c.total)} × ${esc(ty)}</div>` +
+    `<div class="ty">held by <a href="#" id="aggp" class="lbl">${esc(parentName)}</a> — each too small to draw on its own</div>` +
+    `<div class="btns">${addr !== "root" ? `<button class="primary" id="aggzoom">Zoom into ${esc(ellipsize(parentName, F2, 140))}</button>` : ""}</div>` +
+    `<div class="tiles" style="margin-top:8px"><div class="tile"><b>${human(c.total_retained)}</b><span>kept alive in all</span></div>` +
+    `<div class="tile"><b>${human(c.total_retained / Math.max(c.total, 1))}</b><span>average each</span></div></div>` +
+    `<div class="kv" style="margin-top:10px"><div>largest</div><div>${human(d.max)}</div><div>90% are under</div><div>${human(d.p10)}</div><div>median</div><div>${human(d.p50)}</div><div>smallest</div><div>${human(d.min)}</div></div>` +
+    `<h2>Largest first <span class="n">${c.items.length} of ${full(c.total)}</span></h2>` + table(c.items, true) +
+    (c.items.length < c.total && lim < 1000 ? `<div class="more"><button id="aggmore">Show ${Math.min(1000, lim * 3)}</button></div>` : "");
+  wire(el);
+  const z = $("aggzoom"); if (z) z.onclick = () => zoomInto(addr, parentName);
+  const p = $("aggp"); if (p) p.onclick = (e) => { e.preventDefault(); select(addr); };
+  const m = $("aggmore"); if (m) m.onclick = () => showAggregate(id, Math.min(1000, lim * 3));
+}
+function row(x, clickable) {
+  return `<tr class="${clickable && x.type !== "?" ? "click" : ""}${x.addr === selected ? " sel" : ""}" data-addr="${x.addr}">` +
+    `<td>${x.label ? `<span class="lbl">${esc(x.label)}</span>` : ""}${x.value != null ? `${x.label ? " = " : ""}<span class="val">${esc(x.value)}</span>` : ""}${x.label || x.value != null ? "<br>" : ""}` +
+    `${tyDot(x.type)}<span class="ty">${esc(shortType(x.type))}</span> <span class="mono dim2">${x.addr}</span></td>` +
+    `<td class="num">${x.retained != null && x.retained !== x.size ? `${human(x.retained)}<br><span class="dim2">own ${human(x.size)}</span>` : human(x.size)}</td></tr>`;
 }
 function table(rows, clickable) {
   if (!rows || !rows.length) return '<div class="empty">none</div>';
-  return "<table>" + rows.map((x) => `<tr class="${clickable && x.type !== "?" ? "click" : ""}" data-addr="${x.addr}">` +
-    `<td>${x.label ? `<span class="lbl">${esc(x.label)}</span><br>` : ""}<span class="ty">${esc(x.type)}</span> <span class="mono ty">${x.addr}</span></td>` +
-    `<td class="num">${human(x.size)}${x.retained != null ? `<br>retains ${human(x.retained)}` : ""}</td></tr>`).join("") + "</table>";
+  return "<table>" + rows.map((x) => row(x, clickable)).join("") + "</table>";
 }
 function wire(el) {
-  el.querySelectorAll("tr.click, .chip[data-addr]").forEach((r) => r.onclick = () => select(r.dataset.addr));
-  const z = el.querySelector("#zoom");
-  if (z) z.onclick = () => zoomInto(z.dataset.addr, z.dataset.label);
+  el.querySelectorAll("tr.click[data-addr], .step[data-addr]").forEach((r) => r.onclick = () => select(r.dataset.addr));
+  el.querySelectorAll("tr.click[data-addr], .step[data-addr]").forEach((r) => r.ondblclick = () => zoomInto(r.dataset.addr, r.querySelector(".lbl") ? r.querySelector(".lbl").textContent : r.dataset.addr));
 }
 async function inspect(addr, fresh) {
   const el = $("inspector");
-  if (fresh) el.innerHTML = '<div class="empty">reading…</div>';
+  const known = L && L.map.get(addr) ? L.map.get(addr).node : null;
+  const t0 = performance.now();
+  if (fresh) {
+    el.innerHTML = `<div class="big">${known ? esc(nodeName(addr, known)) : `<span class="mono">${esc(addr)}</span>`}</div>` +
+      `<div class="ty">${known ? `${esc(known.type_name)} · keeps ${human(known.retained)} alive` : ""}</div>` +
+      `<div class="progress"><i></i></div><div class="ty" id="wait">Reading it from the process… the watcher answers between rounds.</div>`;
+  }
   let o;
   try { o = await api("/api/object/" + addr); }
-  catch (e) { el.innerHTML = `<div class="big mono">${addr}</div><div class="empty">${esc(e.message)}</div>`; clearInterval(inspectTimer); return; }
-  if (!selected || selected.id !== addr) return;
+  catch (e) {
+    if (selected !== addr) return;
+    el.innerHTML = `<div class="big mono">${esc(addr)}</div><div class="empty" style="margin-top:8px">${esc(e.message)}</div>`;
+    clearInterval(inspectTimer); return;
+  }
+  if (selected !== addr) return;
   const changed = lastObj && lastObj.addr === o.addr && JSON.stringify(lastObj.fields) !== JSON.stringify(o.fields);
   lastObj = o;
-  const name = (o.path && o.path.length && o.path[o.path.length - 1].label) || (o.roots && o.roots[0]) || o.type;
+  objHist.push([performance.now() / 1000, o.retained ?? o.size]);
+  if (objHist.length > 200) objHist.shift();
+  const keep = { st: el.scrollTop, focus: document.activeElement && document.activeElement.id === "ffilter" };
+  renderObject(o, changed, performance.now() - t0);
+  el.scrollTop = keep.st;
+  if (keep.focus) { const f = $("ffilter"); f.focus(); f.setSelectionRange(f.value.length, f.value.length); }
+}
+function objName(o) {
+  const n = findNode(o.addr);
+  return (n && n.label) || (o.roots && o.roots[0]) || (o.path && o.path.length && o.path[o.path.length - 1].label) || shortType(o.type);
+}
+function renderObject(o, changed, ms) {
+  const el = $("inspector");
+  const name = objName(o);
   const h = o.history || {};
+  const fh = (hist.get(o.addr) || []).filter((p) => p[0] >= performance.now() / 1000 - GROW_WIN);
+  const useFrame = fh.length > 3;
+  const src = useFrame ? fh : objHist;
+  const vals = src.map((p) => p[1]);
+  const span = src.length > 1 ? src[src.length - 1][0] - src[0][0] : 0;
+  const g = useFrame ? growth(o.addr) : span > 4 ? (vals[vals.length - 1] - vals[0]) / span : null;
+  const inView = L && L.map.has(o.addr);
+  const parent = o.path && o.path.length > 1 ? o.path[o.path.length - 2] : null;
+  const ff = fieldFilter.toLowerCase();
+  const fields = (o.fields || []).filter((f) => !ff || `${f.label || ""} ${f.value || ""} ${f.type} ${f.addr}`.toLowerCase().includes(ff));
+  const holdsMax = o.holds ? Math.max(1, ...o.holds.by_type.map((t) => t.retained)) : 1;
   el.innerHTML =
-    `<div class="big">${esc(name)}</div><div class="ty">${esc(o.type)} · <span class="mono">${o.addr}</span></div>` +
-    `<div style="margin:10px 0"><button id="zoom" data-addr="${o.addr}" data-label="${esc(name)}">Zoom the graph into what it holds</button></div>` +
-    `<div class="kv">` +
-    `<div>own size</div><div>${human(o.size)}</div>` +
-    `<div>retains</div><div>${human(o.retained)} in ${count(o.retained_count)} objects</div>` +
-    `<div>refcount (now)</div><div>${o.refcount ?? "–"}</div>` +
+    `<div class="big">${tyDot(o.type)}${esc(name)}</div>` +
+    `<div class="ty">${esc(o.type)} · <span class="mono">${o.addr}</span>${o.roots && o.roots.length ? " · a GC root" : ""}</div>` +
+    `<div class="btns">${view.length && view[view.length - 1].addr === o.addr ? `<span class="ty">This is the object the picture is zoomed into.</span>` : `<button class="primary" id="zoom" title="Enter">Zoom into what it keeps alive</button>`}` +
+    (!inView && parent ? `<button id="ctx">Show it in the picture</button>` : "") + `</div>` +
+    `<div class="tiles" style="margin-top:8px">` +
+    `<div class="tile"><b>${human(o.retained)}</b><span>keeps alive · ${count(o.retained_count)} obj</span></div>` +
+    `<div class="tile"><b>${human(o.size)}</b><span>own size · refcount ${o.refcount ?? "–"}</span></div></div>` +
+    (vals.length > 2 ? `<div style="display:flex;align-items:center;gap:8px;margin-top:8px">${spark(vals, 180, 26, g > 0 ? "#ff9f43" : "#5aa2ff")}<span class="ty">${g == null ? "" : `<span class="${g > 0 ? "up" : g < 0 ? "down" : ""}">${rate(g)}</span> ${useFrame ? `over the last ${Math.round(span)} s` : "since selected"}`}</span></div>` : "") +
+    (o.value !== undefined ? `<h2>Value</h2><div class="val" style="white-space:pre-wrap">${esc(typeof o.value === "string" && o.type === "str" ? JSON.stringify(o.value) : o.value)}</div>` : "") +
+    `<h2>Kept alive by <span class="n">dominator path from a root</span></h2><div class="pathc">${(o.path || []).map((p, i) =>
+      `<div class="step" data-addr="${p.addr}" style="padding-left:${4 + Math.min(i, 8) * 8}px">${i ? '<span class="dim2">└</span>' : ""}${tyDot(p.type)}<span class="lbl">${esc(p.label || (findNode(p.addr) || {}).label || shortType(p.type))}</span><span class="r">${human(p.retained)}</span></div>`).join("") || '<div class="empty">not in the last dominator tree yet</div>'}</div>` +
+    (o.holds && o.holds.total ? `<h2>Keeps alive <span class="n">${full(o.holds.total)} objects directly</span></h2>` +
+      o.holds.by_type.slice(0, 6).map((t) => `<div style="margin:3px 0"><div style="display:flex;justify-content:space-between"><span>${tyDot(t.type)}${full(t.count)} × ${esc(shortType(t.type))}</span><span class="ty">${human(t.retained)}</span></div><div class="bar"><i style="width:${(100 * t.retained / holdsMax).toFixed(1)}%;background:${rgba(typeColor(t.type), 0.85)}"></i></div></div>`).join("") +
+      `<div style="margin-top:8px"></div>` + table(o.holds.items.slice(0, 12), true) : "") +
+    `<h2>Fields <span class="n">${full(o.fields_total)}, read ${o.fields_total > 5000 ? "from the graph" : "now"}</span></h2>` +
+    (o.fields_by_type && o.fields_total > 12 ? `<div class="pills">${o.fields_by_type.map((t) => `<span class="pill">${tyDot(t.type)}<b>${count(t.count)}</b> ${esc(shortType(t.type))}</span>`).join("")}</div>` : "") +
+    (o.fields_total > 12 ? `<input class="filter" id="ffilter" placeholder="filter ${o.fields.length} loaded fields" value="${esc(fieldFilter)}">` : "") +
+    `<div id="fields" class="${changed ? "flash" : ""}">${table(fields.slice(0, fieldsShown), true)}</div>` +
+    (fields.length > fieldsShown ? `<div class="more"><button id="fmore">Show ${Math.min(fields.length - fieldsShown, 120)} more</button> <span class="ty">${fields.length - fieldsShown} loaded, ${full(o.fields_total - o.fields_offset - o.fields.length)} beyond</span></div>`
+      : o.fields_total > (o.fields_offset + o.fields.length) ? `<div class="more ty">${full(o.fields_total - o.fields_offset - o.fields.length)} more not loaded (largest are under “Keeps alive”)</div>` : "") +
+    `<h2>Referred to by <span class="n">${full(o.referrers_total)}</span></h2>${table(o.referrers, true)}` +
+    `<h2>History</h2><div class="kv">` +
+    `<div>first seen</div><div>${h.born ? "round " + h.born : "the first full walk"}</div>` +
+    `<div>edges changed</div><div>${h.changes ? `in ${h.changes} rounds, last in round ${h.last_changed} (now ${o.round})` : "never since it was first read"}</div>` +
     `<div>GC-tracked</div><div>${o.tracked ? "yes" : "no"}</div>` +
-    `<div>first seen</div><div>${h.born ? "round " + h.born : "full walk"}</div>` +
-    `<div>edges changed</div><div>${h.changes ? `${h.changes} rounds, last in round ${h.last_changed} (now ${o.round})` : "never, since it was first read"}</div>` +
-    (o.value !== undefined ? `<div>value</div><div class="mono">${esc(JSON.stringify(o.value))}</div>` : "") +
     (o.roots && o.roots.length ? `<div>root</div><div>${o.roots.map(esc).join("<br>")}</div>` : "") +
-    `</div>` +
-    `<h2>Held by (dominator path)</h2><div class="pathc">${(o.path || []).map((p) => `<span class="chip" data-addr="${p.addr}" title="${esc(p.type)} ${p.addr}">${esc(p.label || p.type)}</span>`).join('<span class="ty">›</span>')}</div>` +
-    `<h2>Fields (${count(o.fields_total)}, read now)</h2><div id="fields" class="${changed ? "flash" : ""}">${table(o.fields, true)}</div>` +
-    `<h2>Referrers (${count(o.referrers_total)})</h2>${table(o.referrers, true)}` +
-    (o.holds ? `<h2>Keeps alive (${count(o.holds.total)} direct)</h2>` +
-      `<div class="ty" style="margin-bottom:6px">${o.holds.by_type.slice(0, 6).map((t) => `${count(t.count)} ${esc(t.type)} (${human(t.retained)})`).join(" · ")}</div>` +
-      table(o.holds.items.slice(0, 20), true) : "");
+    `<div>answered in</div><div>${Math.round(ms)} ms (round ${o.round})</div></div>`;
   wire(el);
+  const z = $("zoom"); if (z) z.onclick = () => zoomInto(o.addr, name);
+  const c = $("ctx"); if (c) c.onclick = () => { view = o.path.slice(0, -1).filter((p) => p.addr).map((p) => ({ addr: p.addr, label: p.label || shortType(p.type) })).slice(-1); resetView(); };
+  const fm = $("fmore"); if (fm) fm.onclick = () => { fieldsShown += 120; renderObject(o, false, ms); };
+  const fi = $("ffilter"); if (fi) fi.oninput = () => { fieldFilter = fi.value; fieldsShown = 60; renderObject(o, false, ms); const f2 = $("ffilter"); f2.focus(); f2.setSelectionRange(f2.value.length, f2.value.length); };
 }
 
+// ---- help ------------------------------------------------------------------
+function help(on) { $("help").style.display = on ? "flex" : "none"; if (!on) store("heapspy-help-seen", "1"); }
+$("helpbtn").onclick = () => help(true);
+$("helpclose").onclick = () => help(false);
+$("help").onclick = (e) => { if (e.target.id === "help") help(false); };
+
 // For scripted demos and tests: where each drawn node is, by label.
+window.heapspyDrawMs = () => draw.ms;
 window.heapspyNodes = () => {
   const r = canvas.getBoundingClientRect();
   return (draw.circles || []).map((c) => {
-    const n = (layout.get(c.id) || {}).node || {};
+    const n = (L && L.map.get(c.id) || {}).node || {};
     return { id: c.id, x: r.left + c.x, y: r.top + c.y, r: c.r, label: n.label, type: n.type_name };
   });
 };
 
-resize(); crumbs(); poll(); pollThreads();
-setInterval(poll, 350); setInterval(pollThreads, 1000);
+resize(); crumbs(); idlePanel(); poll(); pollThreads(); pollTypes();
+setInterval(poll, 400); setInterval(pollThreads, 1000); setInterval(pollTypes, 3000);
+setInterval(() => { if (lastOk && performance.now() - lastOk > 4000) { $("dot").className = ""; $("livetxt").textContent = "no answer for " + Math.round((performance.now() - lastOk) / 1000) + " s"; } }, 1000);
+if (!store("heapspy-help-seen") && !REPLAY && !navigator.webdriver) help(true);
 requestAnimationFrame(draw);
 </script>
 </body>
