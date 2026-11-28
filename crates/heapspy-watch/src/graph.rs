@@ -1030,11 +1030,7 @@ impl Graph {
             .as_ref()
             .filter(|_| fast && !self.lists.contains_key(&s))
         {
-            let t: Option<Vec<u64>> = ew
-                .iter()
-                .map(|&w| src.read_u64(w).ok().filter(|&v| v != 0))
-                .collect();
-            if let Some(t) = t {
+            if let Some(t) = src.read_words(ew).filter(|t| !t.contains(&0)) {
                 return Check::Fast(tracked, t);
             }
         }

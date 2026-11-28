@@ -18,8 +18,11 @@ pub const PAGE: u64 = 4096;
 pub const MAX_READ: usize = 256 << 20;
 /// Pages kept before a cache is cleared (128 MiB per thread).
 const MAX_PAGES: usize = 32768;
-/// Pages kept from one bulk fetch for all threads (512 MiB).
-const SHARED_MAX_PAGES: usize = 131072;
+/// Pages kept from one bulk fetch for all threads (4 GiB): every written
+/// page of a round. Above the earlier 512 MiB cap, a hot 1 GiB heap (207k
+/// written pages) left a third of them to per-thread caches that read
+/// them one system call at a time and thrashed.
+const SHARED_MAX_PAGES: usize = 1 << 20;
 
 // The page cache and the read log are per thread (no lock round trips on
 // every field read: they were 15% of the watcher's samples); pages fetched
@@ -153,6 +156,39 @@ impl Tracer {
                 None => false,
             }
         })
+    }
+
+    /// The words at `addrs` (8-aligned), `None` if one cannot be read.
+    /// One lookup per run of addresses in the same bulk-fetched page;
+    /// anything else goes through the ordinary cached read.
+    pub fn read_words(&self, addrs: &[u64]) -> Option<Vec<u64>> {
+        let ver = self.shared_ver.load(Ordering::Acquire);
+        // A handle of its own: the fallback read below borrows SHARED again.
+        let map: Shared = SHARED.with(|sh| {
+            let mut sh = sh.borrow_mut();
+            if sh.0 != ver {
+                *sh = (ver, self.shared.lock().unwrap().clone());
+            }
+            sh.1.clone()
+        });
+        {
+            let mut out = Vec::with_capacity(addrs.len());
+            let mut last: Option<(u64, &[u8])> = None;
+            for &a in addrs {
+                let page = a & !(PAGE - 1);
+                let off = (a - page) as usize;
+                if last.is_none_or(|l| l.0 != page) {
+                    last = map.get(&page).map(|d| (page, &d[..]));
+                }
+                match last {
+                    Some((p, d)) if p == page && off + 8 <= d.len() => {
+                        out.push(u64::from_le_bytes(d[off..off + 8].try_into().unwrap()));
+                    }
+                    _ => out.push(self.read_u64(a).ok()?),
+                }
+            }
+            Some(out)
+        }
     }
 
     /// A read that goes to the target, counted and timed. Reads larger
