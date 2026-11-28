@@ -573,6 +573,10 @@ impl Graph {
     /// [`Graph::record_footprint`] with the ranges already computed (on a
     /// worker).
     fn record_fp(&mut self, slot: u32, fp: &mut Footprint) {
+        // Immutable leaves are not watched: see [`Graph::probe`].
+        if self.is_leaf(slot) {
+            return;
+        }
         self.nodes[slot as usize].ewords = fp.ewords.take();
         if fp.sig == 0 || self.nodes[slot as usize].fp_sig == fp.sig {
             return;
@@ -726,6 +730,37 @@ impl Graph {
         g
     }
 
+    /// After the full walk (type names and layouts are known by then): find the leaf
+    /// types and take every leaf out of the page index (see
+    /// [`Graph::is_leaf`]).
+    pub fn unwatch_leaves(&mut self) {
+        if off("LEAF") {
+            return;
+        }
+        for n in &self.nodes {
+            if self.leaf_types.contains_key(&n.type_addr) {
+                continue;
+            }
+            let kind = match self.type_names.get(&n.type_id.0).map(|s| s.as_str()) {
+                Some("int") if self.long_offsets.is_some() => 1,
+                Some("float") => 2,
+                _ => continue,
+            };
+            self.leaf_types.insert(n.type_addr, (n.type_id, kind));
+        }
+        let (nodes, leaf) = (&mut self.nodes, &self.leaf_types);
+        self.footprint.retain(|_, v| {
+            v.retain(|e| !leaf.contains_key(&nodes[e.slot as usize].type_addr));
+            !v.is_empty()
+        });
+        for n in nodes.iter_mut() {
+            if leaf.contains_key(&n.type_addr) {
+                n.ewords = None;
+                n.fp_sig = 0;
+            }
+        }
+    }
+
     /// This graph's type id for the type at `type_addr`: known, or learned
     /// from the main session (a worker's ids mean nothing here). `own` is
     /// the id when it already comes from the main session.
@@ -781,7 +816,33 @@ impl Graph {
         if same {
             EdgePlan::Resign(sig)
         } else {
-            EdgePlan::New(sig, new)
+            // The multiset difference of old and new, for the in-degrees.
+            let mut a = old.to_vec();
+            let mut b = new.clone();
+            a.sort_unstable();
+            b.sort_unstable();
+            let (mut removed, mut added) = (Vec::new(), Vec::new());
+            let (mut i, mut j) = (0, 0);
+            while i < a.len() || j < b.len() {
+                if j == b.len() || (i < a.len() && a[i] < b[j]) {
+                    removed.push(a[i]);
+                    i += 1;
+                } else if i == a.len() || b[j] < a[i] {
+                    added.push(b[j]);
+                    j += 1;
+                } else {
+                    i += 1;
+                    j += 1;
+                }
+            }
+            EdgePlan::New(
+                sig,
+                NewEdges {
+                    edges: new,
+                    removed,
+                    added,
+                },
+            )
         }
     }
 
@@ -796,32 +857,17 @@ impl Graph {
             EdgePlan::New(sig, new) => (sig, new),
         };
         self.nodes[slot as usize].edge_sig = sig;
-        let old = std::mem::take(&mut self.nodes[slot as usize].edges);
-        // In-degrees: a multiset difference of old and new.
-        let mut a = old.to_vec();
-        let mut b = new.clone();
-        a.sort_unstable();
-        b.sort_unstable();
-        let changed = a != b;
-        let (mut i, mut j) = (0, 0);
-        while i < a.len() || j < b.len() {
-            if j == b.len() || (i < a.len() && a[i] < b[j]) {
-                let n = &mut self.nodes[a[i] as usize];
-                n.indeg = n.indeg.saturating_sub(1);
-                if n.indeg == 0 {
-                    self.pending.push(a[i]);
-                }
-                st.edges_removed += 1;
-                i += 1;
-            } else if i == a.len() || b[j] < a[i] {
-                self.nodes[b[j] as usize].indeg += 1;
-                st.edges_added += 1;
-                j += 1;
-            } else {
-                i += 1;
-                j += 1;
-            }
+        // In-degrees: the multiset difference worked out by the plan.
+        for &x in &new.removed {
+            self.dec(x);
         }
+        for &x in &new.added {
+            self.nodes[x as usize].indeg += 1;
+        }
+        st.edges_removed += new.removed.len() as u64;
+        st.edges_added += new.added.len() as u64;
+        let changed = !(new.removed.is_empty() && new.added.is_empty());
+        let new = new.edges;
         self.nodes[slot as usize].edges = new.into_boxed_slice();
         changed
     }
@@ -1006,6 +1052,61 @@ impl Graph {
         out
     }
 
+    /// Whether `slot` is an immutable leaf (int, float). Leaves have no
+    /// entry in the page index: they have no edges, never change, and are
+    /// only in the graph while something points at them, so the re-read
+    /// of whatever pointed at one is what notices it going (its in-degree
+    /// drops to zero). What that cannot see is the leaf's block reused by
+    /// another object, which [`Graph::probe`] checks whenever a pointer
+    /// newly lands on a known leaf.
+    fn is_leaf(&self, slot: u32) -> bool {
+        !off("LEAF")
+            && self
+                .leaf_types
+                .contains_key(&self.nodes[slot as usize].type_addr)
+    }
+
+    /// What the graph knows about edge target `t` (read-only): unknown, a
+    /// known object, or a known leaf checked against memory.
+    fn probe(&self, src: &Tracer, t: u64) -> Probe {
+        let Some(&x) = self.map.get(&t) else {
+            return Probe::New;
+        };
+        let n = &self.nodes[x as usize];
+        let Some(&(_, kind)) = self.leaf_types.get(&n.type_addr).filter(|_| !off("LEAF")) else {
+            return Probe::Known;
+        };
+        if !still_live(src, t, n.type_addr) {
+            return Probe::Stale(x);
+        }
+        match self.leaf_size(src, t, kind) {
+            Some(sz) if sz != n.size => Probe::Size(x, sz),
+            _ => Probe::Known,
+        }
+    }
+
+    /// Apply a [`Probe`]; true if `t` has to be discovered as a new object.
+    fn settle(&mut self, p: Probe) -> bool {
+        match p {
+            Probe::Known => false,
+            Probe::New => true,
+            Probe::Stale(x) => {
+                self.remove(x);
+                true
+            }
+            Probe::Size(x, sz) => {
+                self.nodes[x as usize].size = sz;
+                false
+            }
+        }
+    }
+
+    /// Whether edge target `t` is not in the graph (as the object it is now).
+    fn unknown(&mut self, src: &Tracer, t: u64) -> bool {
+        let p = self.probe(src, t);
+        self.settle(p)
+    }
+
     /// The header checks of a candidate before it is re-read: freed, an
     /// immutable leaf, a list, or an object for the walker (with its GC
     /// state now). Only reads.
@@ -1031,7 +1132,22 @@ impl Graph {
             .filter(|_| fast && !self.lists.contains_key(&s))
         {
             if let Some(t) = src.read_words(ew).filter(|t| !t.contains(&0)) {
-                return Check::Fast(tracked, t);
+                // Probe the targets that moved (all, when the old edges
+                // do not line up with the words).
+                let aligned = n.edges.len() == t.len();
+                let probes = t
+                    .iter()
+                    .enumerate()
+                    .filter(|&(i, &a)| {
+                        !aligned || {
+                            let o = &self.nodes[n.edges[i] as usize];
+                            !o.live || o.addr != a
+                        }
+                    })
+                    .map(|(_, &a)| (a, self.probe(src, a)))
+                    .filter(|(_, p)| !matches!(p, Probe::Known))
+                    .collect();
+                return Check::Fast(tracked, t, probes);
             }
         }
         if self.type_name(n.type_id) == "list" {
@@ -1284,7 +1400,6 @@ impl Graph {
         // workers when there are enough), then the graph is patched here.
         let mut reparsed: Vec<(u32, Vec<u64>)> = Vec::new();
         let mut list_deltas: Vec<ListDelta> = Vec::new();
-        let mut pages: Vec<Range> = Vec::new();
         let mut queue: Vec<(u64, u32)> = Vec::new();
         let mut seen: FastSet<u64> = FastSet::default();
         tm.filter += ms(t);
@@ -1314,7 +1429,7 @@ impl Graph {
                     continue;
                 }
                 Check::Parse(tracked) => tracked,
-                Check::Fast(tracked, targets) => {
+                Check::Fast(tracked, targets, probes) => {
                     st.fast += 1;
                     st.reparsed += 1;
                     act.reparsed.push(s);
@@ -1323,8 +1438,8 @@ impl Graph {
                     if was_tracked && !tracked && n.indeg == 0 {
                         self.pending.push(s);
                     }
-                    for &t in &targets {
-                        if !self.map.contains_key(&t) && seen.insert(t) {
+                    for (t, p) in probes {
+                        if self.settle(p) && seen.insert(t) {
                             queue.push((t, s));
                         }
                     }
@@ -1339,7 +1454,7 @@ impl Graph {
                         act.reparsed.push(s);
                         self.nodes[s as usize].tracked = tracked;
                         for &(_, t) in &d.changes {
-                            if t != 0 && !self.map.contains_key(&t) && seen.insert(t) {
+                            if t != 0 && self.unknown(src, t) && seen.insert(t) {
                                 queue.push((t, s));
                             }
                         }
@@ -1449,7 +1564,7 @@ impl Graph {
                 }
                 self.record_fp(s, &mut fp);
                 for &t in &p.edges {
-                    if !self.map.contains_key(&t) && seen.insert(t) {
+                    if self.unknown(src, t) && seen.insert(t) {
                         queue.push((t, s));
                     }
                 }
@@ -1462,7 +1577,7 @@ impl Graph {
         let t = std::time::Instant::now();
         let roots = sess.roots().unwrap_or_default();
         for r in &roots {
-            if !self.map.contains_key(&r.0) && seen.insert(r.0) {
+            if self.unknown(src, r.0) && seen.insert(r.0) {
                 queue.push((r.0, NONE));
             }
         }
@@ -1479,7 +1594,7 @@ impl Graph {
             i = queue.len();
             let mut todo: Vec<(u64, u32)> = Vec::new();
             for (a, from) in wave {
-                if !self.leaf_new(src, a, from, round, &mut st, act, &mut pages, &mut added) {
+                if !self.leaf_new(src, a, from, round, &mut st, act, &mut added) {
                     todo.push((a, from));
                 }
             }
@@ -1513,7 +1628,7 @@ impl Graph {
                 };
                 for (&(a, from), d) in todo.iter().zip(parsed) {
                     self.apply_new(
-                        a, from, d, round, &mut st, act, &mut queue, &mut seen, &mut added,
+                        src, a, from, d, round, &mut st, act, &mut queue, &mut seen, &mut added,
                     );
                 }
             }
@@ -1570,7 +1685,6 @@ impl Graph {
         round: u32,
         st: &mut PatchStats,
         act: &mut Activity,
-        pages: &mut Vec<Range>,
         added: &mut Vec<(u32, Vec<u64>)>,
     ) -> bool {
         if off("LEAF") {
@@ -1600,7 +1714,6 @@ impl Graph {
         st.added += 1;
         st.added_bytes += size;
         act.added.push((slot, from));
-        self.record_footprint(slot, &[(a, 32)], &[], pages);
         added.push((slot, Vec::new()));
         true
     }
@@ -1643,6 +1756,7 @@ impl Graph {
     #[allow(clippy::too_many_arguments)]
     fn apply_new(
         &mut self,
+        src: &Tracer,
         a: u64,
         from: u32,
         mut d: Done,
@@ -1688,7 +1802,7 @@ impl Graph {
         act.added.push((slot, from));
         self.record_fp(slot, &mut d.fp);
         for &t in &p.edges {
-            if !self.map.contains_key(&t) && seen.insert(t) {
+            if self.unknown(src, t) && seen.insert(t) {
                 queue.push((t, slot));
             }
         }
@@ -1772,8 +1886,16 @@ enum EdgePlan {
     Same,
     /// Same slots, maybe a new signature.
     Resign(u32),
-    /// New edge slots and signature.
-    New(u32, Vec<u32>),
+    /// New signature and edge slots.
+    New(u32, NewEdges),
+}
+
+/// New edge slots of an object, and how they differ from the old ones as
+/// multisets (whose in-degrees to lower and raise).
+struct NewEdges {
+    edges: Vec<u32>,
+    removed: Vec<u32>,
+    added: Vec<u32>,
 }
 
 /// What a candidate's header check found (see [`Graph::check`]).
@@ -1783,8 +1905,19 @@ enum Check {
     Leaf(Option<u64>),
     List(bool),
     Parse(bool),
-    /// Only edge words changed: (tracked, the edge targets read again).
-    Fast(bool, Vec<u64>),
+    /// Only edge words changed: (tracked, the edge targets read again,
+    /// what is not simply known among those that moved).
+    Fast(bool, Vec<u64>, Vec<(u64, Probe)>),
+}
+
+/// See [`Graph::probe`].
+enum Probe {
+    Known,
+    New,
+    /// A known leaf whose block now holds something else (its slot).
+    Stale(u32),
+    /// A known leaf with another size now.
+    Size(u32, u64),
 }
 
 /// What [`Graph::filter_dirty`] reads while pages are examined in

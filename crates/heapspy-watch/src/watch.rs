@@ -249,6 +249,7 @@ fn run(
     let offs = cpython::offsets_for(src, rt).ok();
     g.list_offsets = offs.as_ref().map(|o| (o.list_ob_item, o.list_allocated));
     g.long_offsets = offs.as_ref().map(|o| (o.long_tag, o.long_digits));
+    g.unwatch_leaves();
     let walk = t0.elapsed();
     let walk_bytes = src.bytes.load(Ordering::Relaxed) - b0;
     let t0 = Instant::now();
