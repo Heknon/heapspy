@@ -31,8 +31,31 @@ const SHARED_MAX_PAGES: usize = 1 << 20;
 /// The generation it was filled in, and the pages (`None`: unreadable).
 type PageCache = (u64, crate::graph::FastMap<u64, Option<Box<[u8]>>>);
 
-/// Pages fetched in bulk this round, shared read-only by every thread.
-type Shared = Arc<crate::graph::FastMap<u64, Box<[u8]>>>;
+/// Pages fetched in bulk this round, shared read-only by every thread:
+/// a few large buffers (one per fetch batch, kept and filled again next
+/// round) and where each page is in them. One buffer per page cost 200k
+/// allocations, a second copy of every page and as many page faults in
+/// the watcher, every round of a hot heap.
+#[derive(Default)]
+pub struct Pages {
+    bufs: Vec<Vec<u8>>,
+    /// Page address -> (buffer, page number in it).
+    index: crate::graph::FastMap<u64, (u32, u32)>,
+}
+
+impl Pages {
+    fn get(&self, page: &u64) -> Option<&[u8]> {
+        let &(b, i) = self.index.get(page)?;
+        let o = i as usize * PAGE as usize;
+        Some(&self.bufs[b as usize][o..o + PAGE as usize])
+    }
+
+    fn is_empty(&self) -> bool {
+        self.index.is_empty()
+    }
+}
+
+type Shared = Arc<Pages>;
 
 thread_local! {
     static CACHE: RefCell<PageCache> = RefCell::new((u64::MAX, Default::default()));
@@ -56,6 +79,10 @@ pub struct Tracer {
     /// and its version (0: none this generation).
     shared: Mutex<Shared>,
     shared_ver: AtomicU64,
+    /// Unpublished page sets still held by some thread, and buffers free
+    /// to fill again.
+    retired: Mutex<Vec<Shared>>,
+    spare: Mutex<Vec<Vec<u8>>>,
 }
 
 impl Tracer {
@@ -69,15 +96,28 @@ impl Tracer {
             refused: AtomicU64::new(0),
             shared: Mutex::new(Default::default()),
             shared_ver: AtomicU64::new(0),
+            retired: Mutex::new(Vec::new()),
+            spare: Mutex::new(Vec::new()),
         })
     }
 
     /// Forget every cached page: the target has run since they were read.
     pub fn invalidate(&self) {
         self.generation.fetch_add(1, Ordering::Relaxed);
-        // The shared pages are from before: unpublish them.
-        *self.shared.lock().unwrap() = Default::default();
+        // The shared pages are from before: unpublish them. Their
+        // buffers are used again once no thread holds them.
+        let old = std::mem::take(&mut *self.shared.lock().unwrap());
         self.shared_ver.fetch_add(1, Ordering::Release);
+        self.release();
+        if !old.is_empty() {
+            self.retired.lock().unwrap().push(old);
+        }
+    }
+
+    /// Drop this thread's handle on the shared pages (a worker does after
+    /// each job, so an idle worker does not keep a round's pages alive).
+    pub fn release(&self) {
+        SHARED.with(|sh| *sh.borrow_mut() = (u64::MAX, Default::default()));
     }
 
     pub fn start_log(&self) {
@@ -105,9 +145,20 @@ impl Tracer {
         // Batches of 4096 pages, spread over the threads: each batch is one
         // process_vm_readv per 1024 pages, and the copies run in parallel
         // in the kernel.
+        {
+            let mut retired = self.retired.lock().unwrap();
+            let mut spare = self.spare.lock().unwrap();
+            for p in std::mem::take(&mut *retired) {
+                match Arc::try_unwrap(p) {
+                    Ok(p) => spare.extend(p.bufs),
+                    Err(p) => retired.push(p),
+                }
+            }
+        }
         let batches: Vec<&[u64]> = want.chunks(4096).collect();
         let fetched = crate::par::map_n(threads, &batches, |chunk| {
-            let mut buf = vec![0u8; chunk.len() * PAGE as usize];
+            let mut buf = self.spare.lock().unwrap().pop().unwrap_or_default();
+            buf.resize(chunk.len() * PAGE as usize, 0);
             let t = Instant::now();
             let ok = self.inner.read_many(chunk, PAGE as usize, &mut buf);
             self.nanos
@@ -115,19 +166,20 @@ impl Tracer {
             self.calls
                 .fetch_add(chunk.len().div_ceil(1024) as u64, Ordering::Relaxed);
             self.bytes.fetch_add(buf.len() as u64, Ordering::Relaxed);
-            chunk
-                .iter()
-                .zip(buf.chunks_exact(PAGE as usize))
-                .zip(ok)
-                .filter(|(_, ok)| *ok)
-                .map(|((&a, data), _)| (a, Box::<[u8]>::from(data)))
-                .collect::<Vec<_>>()
+            (buf, ok)
         });
-        let mut map: crate::graph::FastMap<u64, Box<[u8]>> = Default::default();
-        map.reserve(want.len());
-        map.extend(fetched.into_iter().flatten());
+        let mut pages = Pages::default();
+        pages.index.reserve(want.len());
+        for (b, (chunk, (buf, ok))) in batches.iter().zip(fetched).enumerate() {
+            for (i, (&a, ok)) in chunk.iter().zip(ok).enumerate() {
+                if ok {
+                    pages.index.insert(a, (b as u32, i as u32));
+                }
+            }
+            pages.bufs.push(buf);
+        }
         // Published for every thread until the next invalidate.
-        *self.shared.lock().unwrap() = Arc::new(map);
+        *self.shared.lock().unwrap() = Arc::new(pages);
         self.shared_ver.fetch_add(1, Ordering::Release);
     }
 
@@ -160,7 +212,7 @@ impl Tracer {
 
     /// Run `f` on this round's bulk-fetched pages. `f` must not read
     /// through this source (the handle is borrowed while it runs).
-    fn with_shared<R>(&self, f: impl FnOnce(&crate::graph::FastMap<u64, Box<[u8]>>) -> R) -> R {
+    fn with_shared<R>(&self, f: impl FnOnce(&Pages) -> R) -> R {
         let ver = self.shared_ver.load(Ordering::Acquire);
         SHARED.with(|sh| {
             {
@@ -243,7 +295,7 @@ impl Tracer {
                 let page = a & !(PAGE - 1);
                 let off = (a - page) as usize;
                 if last.is_none_or(|l| l.0 != page) {
-                    last = map.get(&page).map(|d| (page, &d[..]));
+                    last = map.get(&page).map(|d| (page, d));
                 }
                 match last {
                     Some((p, d)) if p == page && off + 8 <= d.len() => {

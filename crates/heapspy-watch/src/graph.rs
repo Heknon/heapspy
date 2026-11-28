@@ -98,6 +98,13 @@ pub struct Fp {
     /// the page (an item array, a dict table, a straddling object).
     off: u16,
     gc: bool,
+    /// Which words of the first range are edge words of the object (bit
+    /// i: word `lo / 8 + i`), so the filter can tell "only pointers
+    /// changed" without fetching the node: valid when `ev` is 1. `ev` 2:
+    /// the object has no edge words (always the walker); 0: ask the node
+    /// (edge words outside the first 64 words of the range).
+    emask: u64,
+    ev: u8,
 }
 
 const NOT_HERE: u16 = u16::MAX;
@@ -223,7 +230,7 @@ pub struct Graph {
     pub long_offsets: Option<(u64, u64)>,
     /// Pages whose content changed this round (set by the filter).
     written: FastSet<u64>,
-    /// Leaf addresses checked against memory this round.
+    /// Leaf addresses checked against memory in the current batch.
     verified: FastSet<u64>,
     /// Pages with entries that have no baseline yet (see [`Graph::seed`]),
     /// and those given one last round.
@@ -673,8 +680,11 @@ impl Graph {
             n.fp_sig = leaf_tok(fp.leaf);
             return;
         }
+        // The page index holds each entry's edge-word mask: it has to be
+        // set again when the edge words change, even with the same reads.
+        let same_words = self.nodes[slot as usize].ewords == fp.ewords;
         self.nodes[slot as usize].ewords = fp.ewords.take();
-        if fp.sig == 0 || self.nodes[slot as usize].fp_sig == fp.sig {
+        if fp.sig == 0 || (same_words && self.nodes[slot as usize].fp_sig == fp.sig) {
             return;
         }
         self.set_footprint(slot, &fp.ranges);
@@ -691,6 +701,19 @@ impl Graph {
             } else {
                 NOT_HERE
             };
+            let (mut emask, mut ev) = (0u64, 2u8);
+            if let Some(ew) = &self.nodes[slot as usize].ewords {
+                ev = 1;
+                let (w0, w1) = word_span(r.lo, r.hi);
+                for &a in ew.iter().filter(|&&a| a / PAGE == p) {
+                    let i = ((a - p * PAGE) / 8) as usize;
+                    if i >= w0 && i < w1 && i - w0 < 64 {
+                        emask |= 1 << (i - w0);
+                    } else {
+                        ev = 0;
+                    }
+                }
+            }
             let v = self.footprint.entry(p).or_default();
             let new = Fp {
                 slot,
@@ -702,11 +725,13 @@ impl Graph {
                 hi2: r.hi2,
                 off,
                 gc,
+                emask,
+                ev,
             };
             match v.iter_mut().find(|e| e.slot == slot) {
                 Some(e) => {
-                    if (e.lo, e.hi, e.lo2, e.hi2, e.off, e.gc)
-                        != (new.lo, new.hi, new.lo2, new.hi2, off, gc)
+                    if (e.lo, e.hi, e.lo2, e.hi2, e.off, e.gc, e.emask, e.ev)
+                        != (new.lo, new.hi, new.lo2, new.hi2, off, gc, emask, ev)
                     {
                         *e = new;
                     }
@@ -1262,8 +1287,10 @@ impl Graph {
 
     /// Whether edge target `t` is not in the graph (as the object it is now).
     fn unknown(&mut self, src: &Tracer, t: u64) -> bool {
-        // A leaf already read this round (a shared key string has
-        // thousands of referrers) is not read again.
+        // A leaf already read since the pointers of this batch were (a
+        // shared key string has thousands of referrers) is not read
+        // again. The set is cleared before each batch: a check made
+        // before a pointer was read proves nothing about it.
         if self.verified.contains(&t) {
             return false;
         }
@@ -1900,6 +1927,7 @@ impl Graph {
                         st.reparsed += 1;
                         act.reparsed.push(s);
                         self.nodes[s as usize].tracked = tracked;
+                        self.verified.clear();
                         for &(_, t) in &d.changes {
                             if t != 0 && self.unknown(src, t) && seen.insert(t) {
                                 queue.push((t, s));
@@ -1965,6 +1993,9 @@ impl Graph {
             };
             tm.parse += ms(t);
             let t = std::time::Instant::now();
+            // What was checked against memory before these parses says
+            // nothing about pointers they read.
+            self.verified.clear();
             for (&(s, tracked), (r, mut fp)) in jobs.iter().zip(results) {
                 let (addr, was_tracked, size) = {
                     let n = &self.nodes[s as usize];
@@ -2024,6 +2055,7 @@ impl Graph {
         // 3. Roots: frames and thread state change all the time.
         let t = std::time::Instant::now();
         let roots = sess.roots().unwrap_or_default();
+        self.verified.clear();
         for r in &roots {
             if self.unknown(src, r.0) && seen.insert(r.0) {
                 queue.push((r.0, NONE));
@@ -2075,6 +2107,7 @@ impl Graph {
                         .map(|&(a, _)| self.parse_new(sess, src, a))
                         .collect(),
                 };
+                self.verified.clear();
                 for (&(a, from), d) in todo.iter().zip(parsed) {
                     self.apply_new(
                         src, a, from, d, round, &mut st, act, &mut queue, &mut seen, &mut added,
@@ -2550,41 +2583,66 @@ impl PageCtx<'_> {
                 o.unchanged += 1;
                 continue;
             }
-            let n = &self.nodes[e.slot as usize];
-            if !n.live {
-                dead = true;
-                e.slot = NONE;
-                continue;
-            }
             // The same bytes with the object's edge words zeroed: if that
-            // did not change, only edge words did.
-            let slow = match &n.ewords {
-                None => true,
-                Some(ew) => {
-                    let base = p * PAGE;
-                    ew_idx.clear();
-                    ew_idx.extend(
-                        ew.iter()
-                            .filter(|&&a| a / PAGE == p)
-                            .map(|&a| ((a - base) / 8) as usize),
-                    );
-                    let mut shape = |lo: u16, hi: u16| {
-                        let (lo, hi) = word_span(lo, hi);
-                        tmp[lo..hi].copy_from_slice(&words[lo..hi]);
-                        for &i in &ew_idx {
-                            if (lo..hi).contains(&i) {
-                                tmp[i] = 0;
-                            }
-                        }
-                        hash_words(&tmp[lo..hi])
-                    };
-                    let mut sh = shape(e.lo, e.hi);
+            // did not change, only edge words did. An object located here
+            // carries its edge-word mask in the entry (and is dropped from
+            // the page when it dies), so its node is not fetched: that
+            // was two cache misses per changed object.
+            let slow = if e.off != NOT_HERE && e.ev != 0 {
+                if e.ev == 2 {
+                    true
+                } else {
+                    let (lo, hi) = word_span(e.lo, e.hi);
+                    tmp[lo..hi].copy_from_slice(&words[lo..hi]);
+                    let mut m = e.emask;
+                    while m != 0 {
+                        tmp[lo + m.trailing_zeros() as usize] = 0;
+                        m &= m - 1;
+                    }
+                    let mut sh = hash_words(&tmp[lo..hi]);
                     if e.hi2 > e.lo2 {
-                        sh = sh.rotate_left(13) ^ shape(e.lo2, e.hi2);
+                        let (lo, hi) = word_span(e.lo2, e.hi2);
+                        sh = sh.rotate_left(13) ^ hash_words(&words[lo..hi]);
                     }
                     let sh = (sh as u32).max(1);
                     let old_sh = std::mem::replace(&mut e.shape, sh);
                     old == 0 || old_sh != sh
+                }
+            } else {
+                let n = &self.nodes[e.slot as usize];
+                if !n.live {
+                    dead = true;
+                    e.slot = NONE;
+                    continue;
+                }
+                match &n.ewords {
+                    None => true,
+                    Some(ew) => {
+                        let base = p * PAGE;
+                        ew_idx.clear();
+                        ew_idx.extend(
+                            ew.iter()
+                                .filter(|&&a| a / PAGE == p)
+                                .map(|&a| ((a - base) / 8) as usize),
+                        );
+                        let mut shape = |lo: u16, hi: u16| {
+                            let (lo, hi) = word_span(lo, hi);
+                            tmp[lo..hi].copy_from_slice(&words[lo..hi]);
+                            for &i in &ew_idx {
+                                if (lo..hi).contains(&i) {
+                                    tmp[i] = 0;
+                                }
+                            }
+                            hash_words(&tmp[lo..hi])
+                        };
+                        let mut sh = shape(e.lo, e.hi);
+                        if e.hi2 > e.lo2 {
+                            sh = sh.rotate_left(13) ^ shape(e.lo2, e.hi2);
+                        }
+                        let sh = (sh as u32).max(1);
+                        let old_sh = std::mem::replace(&mut e.shape, sh);
+                        old == 0 || old_sh != sh
+                    }
                 }
             };
             if e.off == NOT_HERE {
@@ -2594,7 +2652,7 @@ impl PageCtx<'_> {
             } else {
                 o.slice += 1;
                 if self.types {
-                    o.slice_types.push(n.type_id.0);
+                    o.slice_types.push(self.nodes[e.slot as usize].type_id.0);
                 }
             }
             o.located += (e.off != NOT_HERE) as u64;

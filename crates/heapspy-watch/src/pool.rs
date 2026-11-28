@@ -89,6 +89,7 @@ impl Pool {
                             .map(|it| work(sess, src, it, &mut names))
                             .collect();
                         sess.end_round();
+                        src.release();
                         if done_tx.send((idx, out)).is_err() {
                             break;
                         }
