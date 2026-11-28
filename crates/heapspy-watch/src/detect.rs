@@ -170,7 +170,18 @@ pub struct Detector {
     buf: Vec<u64>,
     /// Heap mappings seen last round.
     ranges: Vec<(u64, u64)>,
+    /// Pagehash with a mask: each page's masked hash, once there is one;
+    /// `hashes` then only holds raw hashes from before the graph existed.
+    masked: FastMap<u64, u64>,
+    rounds: u64,
+    present: u64,
 }
+
+/// Something that masks, in a page's words, what the graph ignores.
+pub type Mask<'a> = Option<&'a dyn Fn(u64, &mut [u64])>;
+
+/// How often `uffdwp` counts present pages (only for the dirty share).
+const PRESENT_EVERY: u64 = 32;
 
 /// Pages of `old` ranges that no range of `new` covers: memory unmapped
 /// since (pymalloc returns empty arenas to the OS).
@@ -191,6 +202,8 @@ pub struct Changes {
     pub dirty_pages: Vec<u64>,
     /// Pools (16 KiB-aligned addresses) whose header changed.
     pub pools: FastSet<u64>,
+    /// Changed pages already read and masked (pagehash with a mask).
+    pub given: FastMap<u64, Vec<u64>>,
     pub stats: DetectStats,
 }
 
@@ -206,6 +219,9 @@ impl Detector {
             counters,
             buf: Vec::new(),
             ranges: Vec::new(),
+            masked: FastMap::default(),
+            rounds: 0,
+            present: 0,
         })
     }
 
@@ -253,21 +269,28 @@ impl Detector {
                 self.clear_refs()?;
             }
             Detect::Pagehash | Detect::Uffdwp => {
-                self.changes(src, rt_src)?;
+                self.changes(src, rt_src, None)?;
             }
             Detect::Pooldiff => {
-                self.changes(src, rt_src)?;
+                self.changes(src, rt_src, None)?;
             }
         }
         Ok(())
     }
 
+    /// What changed since the last call. With `mask`, pagehash compares
+    /// pages with reference counts and GC links masked, and hands the
+    /// masked words of changed pages over in [`Changes::given`], so they are
+    /// not read and hashed a second time.
     pub fn changes(
         &mut self,
         src: &Tracer,
         rt_src: &dyn heapspy_reader::MemorySource,
+        mask: Mask<'_>,
     ) -> Result<Changes> {
         let t = std::time::Instant::now();
+        self.rounds += 1;
+        let mut given: FastMap<u64, Vec<u64>> = FastMap::default();
         let mut st = DetectStats::default();
         let mut dirty_pages = Vec::new();
         let mut pools = FastSet::default();
@@ -278,8 +301,12 @@ impl Detector {
         let old_ranges = std::mem::replace(&mut self.ranges, ranges.clone());
         match self.kind {
             Detect::Uffdwp => {
-                let (present, _) = self.scan_pagemap()?;
-                st.heap_pages = present;
+                // Present pages only feed the dirty-share statistic; reading
+                // the whole pagemap for them every round is O(heap).
+                if self.present == 0 || self.rounds % PRESENT_EVERY == 0 {
+                    self.present = self.scan_pagemap()?.0;
+                }
+                st.heap_pages = self.present;
                 // Memory mapped since last round may have been written before
                 // the target registered it: all of it counts as changed.
                 if !old_ranges.is_empty() {
@@ -330,15 +357,39 @@ impl Detector {
                         if src.direct(base, buf).is_ok() {
                             for (k, pg) in buf.chunks_exact(PAGE as usize).enumerate() {
                                 let page = base / PAGE + k as u64;
-                                let h = page_hash(pg);
                                 st.heap_pages += 1;
                                 // Not put in the read cache: the parse that
                                 // follows should see the page as it is then,
                                 // not as it was during the scan.
-                                if self.hashes.get(&page) != Some(&h) {
-                                    dirty_pages.push(page);
+                                match mask {
+                                    Some(m) => {
+                                        let mut w: Vec<u64> = pg
+                                            .chunks_exact(8)
+                                            .map(|c| u64::from_le_bytes(c.try_into().unwrap()))
+                                            .collect();
+                                        // Until a page has a masked hash, its
+                                        // raw hash from before the walk decides.
+                                        let changed = match self.masked.get(&page) {
+                                            None => self.hashes.get(&page) != Some(&page_hash(pg)),
+                                            Some(_) => false,
+                                        };
+                                        m(page, &mut w);
+                                        let h = crate::graph::hash_words(&w);
+                                        let old = self.masked.insert(page, h);
+                                        if changed || old.is_some_and(|o| o != h) {
+                                            dirty_pages.push(page);
+                                            given.insert(page, w);
+                                        }
+                                        next.insert(page, 0);
+                                    }
+                                    None => {
+                                        let h = page_hash(pg);
+                                        if self.hashes.get(&page) != Some(&h) {
+                                            dirty_pages.push(page);
+                                        }
+                                        next.insert(page, h);
+                                    }
                                 }
-                                next.insert(page, h);
                             }
                         }
                         i = j;
@@ -348,7 +399,28 @@ impl Detector {
                 // Pages gone since last round (unmapped, or dropped by
                 // the allocator) changed too: what was in them is gone.
                 dirty_pages.extend(self.hashes.keys().filter(|p| !next.contains_key(p)));
-                self.hashes = next;
+                if mask.is_some() {
+                    self.masked.retain(|p, _| next.contains_key(p));
+                    // Keep the raw hashes of pages with no masked hash yet;
+                    // the others are no longer needed.
+                    let masked = &self.masked;
+                    let old = std::mem::take(&mut self.hashes);
+                    self.hashes = next
+                        .into_keys()
+                        .map(|p| {
+                            (
+                                p,
+                                if masked.contains_key(&p) {
+                                    0
+                                } else {
+                                    old.get(&p).copied().unwrap_or(0)
+                                },
+                            )
+                        })
+                        .collect();
+                } else {
+                    self.hashes = next;
+                }
             }
             Detect::Pooldiff => {
                 let (present, _) = self.scan_pagemap()?;
@@ -376,6 +448,7 @@ impl Detector {
         Ok(Changes {
             dirty_pages,
             pools,
+            given,
             stats: st,
         })
     }

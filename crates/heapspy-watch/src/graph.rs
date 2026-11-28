@@ -81,6 +81,11 @@ pub struct PatchStats {
     pub refcount_only_pages: u64,
     /// Reads that looked torn and were kept for the next round.
     pub torn: u64,
+    /// Objects on changed pages whose own slice did not change (not re-read).
+    pub unchanged_on_changed_pages: u64,
+    /// Large lists updated slot by slot, and the slots they re-read.
+    pub lists_incremental: u64,
+    pub list_slots_read: u64,
 }
 
 /// Per-round activity, by slot, for the video frames.
@@ -115,13 +120,46 @@ pub struct Graph {
     /// at most.
     failed: FastMap<u64, u8>,
     /// Hash of each page as last read, with reference counts and GC links
-    /// of the objects in it masked out (see [`Graph::masked_hash`]).
+    /// of the objects in it masked out (see [`Graph::mask_words`]).
     page_hash: FastMap<u64, u64>,
     /// Filter dirty pages through `page_hash` (on by default).
     pub mask: bool,
     /// What the watcher saw happen to objects that changed or appeared
     /// after the full walk (for the object inspector).
     pub history: FastMap<u32, History>,
+    /// Hash of each object's own slice of its page, masked, as last seen:
+    /// a changed page re-reads only the objects whose slice changed.
+    region_hash: FastMap<u32, u64>,
+    /// Large lists followed slot by slot instead of re-parsed whole.
+    lists: FastMap<u32, ListState>,
+    /// `(ob_item, allocated)` offsets of `PyListObject`, when known.
+    pub list_offsets: Option<(u64, u64)>,
+}
+
+/// A large list as last read: its item array and the target of each item.
+#[derive(Default)]
+struct ListState {
+    items: u64,
+    alloc: u64,
+    addrs: Vec<u64>,
+    /// Slot of each item's target (NONE when not in the graph).
+    slots: Vec<u32>,
+    /// Items whose target did not parse (perhaps half-built when read):
+    /// read again every round until they do.
+    unresolved: Vec<usize>,
+}
+
+/// Lists at least this long are followed incrementally.
+const BIG_LIST: usize = 2048;
+
+/// What a big list's re-read found: where it changed.
+struct ListDelta {
+    slot: u32,
+    len: usize,
+    changes: Vec<(usize, u64)>,
+    items: u64,
+    alloc: u64,
+    size: u64,
 }
 
 #[derive(Clone, Copy, Debug, Default, serde::Serialize)]
@@ -362,6 +400,8 @@ impl Graph {
     }
 
     fn remove(&mut self, slot: u32) {
+        self.lists.remove(&slot);
+        self.region_hash.remove(&slot);
         let n = &mut self.nodes[slot as usize];
         if !n.live {
             return;
@@ -389,80 +429,261 @@ impl Graph {
     /// "tracked or not" is kept. CPython writes reference counts even when
     /// it only reads an object, and a collection rewrites the GC links of
     /// every object it visits; neither changes an edge.
-    fn masked_hash(&self, page: u64, data: &[u8]) -> u64 {
+    /// Mask, in the words of `page`, what the graph does not depend on.
+    pub fn mask_words(&self, page: u64, words: &mut [u64]) {
         let base = page * PAGE;
-        let mut words: Vec<u64> = data
-            .chunks_exact(8)
-            .map(|c| u64::from_le_bytes(c.try_into().unwrap()))
-            .collect();
-        if let Some(v) = self.footprint.get(&page) {
-            for &s in v {
+        let Some(v) = self.footprint.get(&page) else {
+            return;
+        };
+        for &s in v {
+            let n = &self.nodes[s as usize];
+            if !n.live {
+                continue;
+            }
+            let mut put = |a: u64, f: &dyn Fn(u64) -> u64| {
+                if a >= base && a < base + PAGE {
+                    let i = ((a - base) / 8) as usize;
+                    words[i] = f(words[i]);
+                }
+            };
+            put(n.addr, &|_| 0);
+            if n.gc {
+                put(n.addr.wrapping_sub(16), &|w| (w != 0) as u64);
+                put(n.addr.wrapping_sub(8), &|_| 0);
+            }
+        }
+    }
+
+    /// The candidates of the changed pages in `dirty`: for each page whose
+    /// masked content changed, the objects in it whose own slice changed
+    /// (see below), plus every
+    /// object that reads the page without living in it (item arrays, dict
+    /// tables, an object straddling the page). Slices start 32 bytes before
+    /// the object (GC header and managed dict/weakref words) and overlap the
+    /// next object's header. `given` holds pages already
+    /// read and masked (the page-hash scan), already known to have changed.
+    fn filter_dirty(
+        &mut self,
+        src: &Tracer,
+        dirty: &[u64],
+        given: &FastMap<u64, Vec<u64>>,
+        st: &mut PatchStats,
+        changed: &mut FastSet<u64>,
+    ) -> Vec<u32> {
+        let mut out = Vec::new();
+        let mut buf = vec![0u8; PAGE as usize];
+        let mut words = vec![0u64; (PAGE / 8) as usize];
+        for &p in dirty {
+            let base = p * PAGE;
+            let slots: Vec<u32> = self.footprint.get(&p).cloned().unwrap_or_default();
+            if let Some(w) = given.get(&p) {
+                words.copy_from_slice(w);
+            } else {
+                if heapspy_reader::MemorySource::read(src, base, &mut buf).is_err() {
+                    self.page_hash.remove(&p);
+                    changed.insert(p);
+                    out.extend(slots);
+                    continue;
+                }
+                for (w, c) in words.iter_mut().zip(buf.chunks_exact(8)) {
+                    *w = u64::from_le_bytes(c.try_into().unwrap());
+                }
+                self.mask_words(p, &mut words);
+                let h = hash_words(&words);
+                if self.page_hash.insert(p, h) == Some(h) {
+                    st.refcount_only_pages += 1;
+                    continue;
+                }
+            }
+            changed.insert(p);
+            let mut located: Vec<(u64, u32)> = Vec::new();
+            for s in slots {
                 let n = &self.nodes[s as usize];
                 if !n.live {
                     continue;
                 }
-                let mut put = |a: u64, f: &dyn Fn(u64) -> u64| {
-                    if a >= base && a < base + PAGE {
-                        let i = ((a - base) / 8) as usize;
-                        words[i] = f(words[i]);
-                    }
-                };
-                put(n.addr, &|_| 0);
-                if n.gc {
-                    put(n.addr.wrapping_sub(16), &|w| (w != 0) as u64);
-                    put(n.addr.wrapping_sub(8), &|_| 0);
+                if n.addr / PAGE == p {
+                    located.push((n.addr, s));
+                } else {
+                    out.push(s);
                 }
             }
-        }
-        let mut h = 0xcbf2_9ce4_8422_2325u64;
-        for w in words {
-            h = (h ^ w).wrapping_mul(0x0000_0100_0000_01b3).rotate_left(31);
-        }
-        h
-    }
-
-    /// The dirty pages whose masked content changed since they were last
-    /// read (or that were never read, or cannot be read now).
-    fn filter_dirty(&mut self, src: &Tracer, dirty: &[u64], st: &mut PatchStats) -> Vec<u64> {
-        let mut out = Vec::with_capacity(dirty.len());
-        let mut buf = vec![0u8; PAGE as usize];
-        for &p in dirty {
-            if heapspy_reader::MemorySource::read(src, p * PAGE, &mut buf).is_err() {
-                self.page_hash.remove(&p);
-                out.push(p);
-                continue;
-            }
-            let h = self.masked_hash(p, &buf);
-            if self.page_hash.insert(p, h) == Some(h) {
-                st.refcount_only_pages += 1;
-            } else {
-                out.push(p);
+            located.sort_unstable();
+            located.dedup();
+            for (k, &(a, s)) in located.iter().enumerate() {
+                let start = a.saturating_sub(32).max(base);
+                // To the next object's address, not its header: slices
+                // overlap a little rather than cut off an object's tail.
+                let end = located
+                    .get(k + 1)
+                    .map(|&(b, _)| b.max(start))
+                    .unwrap_or(base + PAGE);
+                let w = &words[((start - base) / 8) as usize..((end - base) / 8) as usize];
+                let h = hash_words(w);
+                if self.region_hash.insert(s, h) == Some(h) {
+                    st.unchanged_on_changed_pages += 1;
+                } else {
+                    out.push(s);
+                }
             }
         }
         out
     }
 
+    /// Re-read a big list slot by slot: the item array's changed pages and
+    /// its new tail only. `None` when the list does not qualify or looks
+    /// torn; the walker parses it then.
+    fn list_delta(&mut self, src: &Tracer, s: u32, changed: &FastSet<u64>) -> Option<ListDelta> {
+        let (oi, oa) = self.list_offsets?;
+        let n = &self.nodes[s as usize];
+        if !self.lists.contains_key(&s) && n.edges.len() < BIG_LIST {
+            return None;
+        }
+        let addr = n.addr;
+        let len = src.read_u64(addr + 16).ok()?;
+        let items = src.read_u64(addr + oi).ok()?;
+        let alloc = src.read_u64(addr + oa).ok()?;
+        if len > alloc || alloc > 1 << 28 || (len > 0 && items == 0) {
+            return None;
+        }
+        let len = len as usize;
+        let st = self.lists.entry(s).or_default();
+        let mut changes = Vec::new();
+        let read = |from: usize, to: usize, changes: &mut Vec<(usize, u64)>| -> Option<u64> {
+            if from >= to {
+                return Some(0);
+            }
+            let mut b = vec![0u8; (to - from) * 8];
+            src.read(items + from as u64 * 8, &mut b).ok()?;
+            for (k, c) in b.chunks_exact(8).enumerate() {
+                let v = u64::from_le_bytes(c.try_into().unwrap());
+                if st.addrs.get(from + k) != Some(&v) {
+                    changes.push((from + k, v));
+                }
+            }
+            Some((to - from) as u64)
+        };
+        let fresh = st.items != items || st.addrs.is_empty();
+        if fresh {
+            // New or moved array: read it all, still without the walker.
+            read(0, len, &mut changes)?;
+        } else {
+            let shared = len.min(st.addrs.len());
+            let first = items / PAGE;
+            let last = (items + (shared as u64 * 8).max(1) - 1) / PAGE;
+            for pg in first..=last {
+                if !changed.contains(&pg) {
+                    continue;
+                }
+                let lo = ((pg * PAGE).max(items) - items) / 8;
+                let hi = (((pg + 1) * PAGE - items) / 8).min(shared as u64);
+                read(lo as usize, hi as usize, &mut changes)?;
+            }
+            read(shared, len, &mut changes)?;
+        }
+        for &i in &st.unresolved {
+            if i < len && !changes.iter().any(|c| c.0 == i) {
+                let v = src.read_u64(items + i as u64 * 8).ok()?;
+                changes.push((i, v));
+            }
+        }
+        // As the walker sizes an exact list: basicsize, GC header, item array.
+        let size = 40 + 16 + alloc * 8;
+        Some(ListDelta {
+            slot: s,
+            len,
+            changes,
+            items,
+            alloc,
+            size,
+        })
+    }
+
+    /// Apply a [`ListDelta`] once new objects have slots.
+    fn apply_list(&mut self, d: ListDelta, st: &mut PatchStats) -> bool {
+        let mut ls = self.lists.remove(&d.slot).unwrap_or_default();
+        let mut changed = false;
+        // Items past the new end are gone.
+        while ls.slots.len() > d.len {
+            let old = ls.slots.pop().unwrap();
+            ls.addrs.pop();
+            if old != NONE {
+                self.dec(old);
+                st.edges_removed += 1;
+            }
+            changed = true;
+        }
+        ls.slots.resize(d.len.max(ls.slots.len()), NONE);
+        ls.addrs.resize(d.len.max(ls.addrs.len()), 0);
+        for (i, a) in d.changes {
+            let new = self.map.get(&a).copied().unwrap_or(NONE);
+            let old = ls.slots[i];
+            ls.addrs[i] = a;
+            if old != new {
+                if old != NONE {
+                    self.dec(old);
+                    st.edges_removed += 1;
+                }
+                if new != NONE {
+                    self.nodes[new as usize].indeg += 1;
+                    st.edges_added += 1;
+                }
+                ls.slots[i] = new;
+                changed = true;
+            }
+        }
+        ls.unresolved = ls
+            .slots
+            .iter()
+            .zip(&ls.addrs)
+            .enumerate()
+            .filter(|(_, (&s, &a))| s == NONE && a != 0)
+            .map(|(i, _)| i)
+            .collect();
+        ls.items = d.items;
+        ls.alloc = d.alloc;
+        let n = &mut self.nodes[d.slot as usize];
+        n.size = d.size;
+        if changed {
+            n.edges = ls.slots.iter().copied().filter(|&x| x != NONE).collect();
+        }
+        // The array may have grown into new pages.
+        let pages: Vec<u64> = if d.len > 0 {
+            (d.items / PAGE..=(d.items + d.len as u64 * 8 - 1) / PAGE).collect()
+        } else {
+            Vec::new()
+        };
+        self.add_footprint(d.slot, &pages);
+        self.lists.insert(d.slot, ls);
+        changed
+    }
+
+    fn dec(&mut self, s: u32) {
+        let n = &mut self.nodes[s as usize];
+        n.indeg = n.indeg.saturating_sub(1);
+        if n.indeg == 0 {
+            self.pending.push(s);
+        }
+    }
+
     /// One incremental round. `dirty_pages` are page numbers whose content
-    /// may have changed; `forced` are slots to re-read regardless.
+    /// may have changed; `given` holds some of them already read and masked
+    /// (and known changed); `forced` are slots to re-read regardless.
     pub fn patch(
         &mut self,
         sess: &mut Session<'_, '_>,
         src: &Tracer,
         dirty_pages: &[u64],
+        given: &FastMap<u64, Vec<u64>>,
         forced: &[u32],
         act: &mut Activity,
     ) -> PatchStats {
         self.round += 1;
         let round = self.round;
         let mut st = PatchStats::default();
-        let filtered;
-        let dirty_pages = if self.mask {
-            filtered = self.filter_dirty(src, dirty_pages, &mut st);
-            &filtered[..]
-        } else {
-            dirty_pages
-        };
-        // 1. Candidates: objects whose footprint has a dirty page.
+        let mut changed_pages: FastSet<u64> = FastSet::default();
+        // 1. Candidates: the objects whose part of a changed page changed
+        // (or, unmasked, every object whose footprint has a dirty page).
         let mut cands: Vec<u32> = Vec::new();
         let push = |g: &mut Graph, s: u32, c: &mut Vec<u32>| {
             let n = &mut g.nodes[s as usize];
@@ -471,11 +692,19 @@ impl Graph {
                 c.push(s);
             }
         };
-        for p in dirty_pages {
-            if let Some(v) = self.footprint.get(p) {
-                let v = v.clone();
-                for s in v {
-                    push(self, s, &mut cands);
+        if self.mask {
+            let c = self.filter_dirty(src, dirty_pages, given, &mut st, &mut changed_pages);
+            for s in c {
+                push(self, s, &mut cands);
+            }
+        } else {
+            changed_pages.extend(dirty_pages.iter().copied());
+            for p in dirty_pages {
+                if let Some(v) = self.footprint.get(p) {
+                    let v = v.clone();
+                    for s in v {
+                        push(self, s, &mut cands);
+                    }
                 }
             }
         }
@@ -490,6 +719,7 @@ impl Graph {
 
         // 2. Re-read them. Freed ones go; the rest are parsed again.
         let mut reparsed: Vec<(u32, Vec<u64>)> = Vec::new();
+        let mut list_deltas: Vec<ListDelta> = Vec::new();
         let mut pages = Vec::new();
         let mut queue: Vec<(u64, u32)> = Vec::new();
         let mut seen: FastSet<u64> = FastSet::default();
@@ -510,6 +740,23 @@ impl Graph {
             } else {
                 (false, false)
             };
+            if self.type_name(self.nodes[s as usize].type_id) == "list" {
+                if let Some(d) = self.list_delta(src, s, &changed_pages) {
+                    st.lists_incremental += 1;
+                    st.list_slots_read += d.changes.len() as u64;
+                    st.reparsed += 1;
+                    act.reparsed.push(s);
+                    self.nodes[s as usize].tracked = tracked;
+                    for &(_, t) in &d.changes {
+                        if t != 0 && !self.map.contains_key(&t) && seen.insert(t) {
+                            queue.push((t, s));
+                        }
+                    }
+                    list_deltas.push(d);
+                    continue;
+                }
+                self.lists.remove(&s);
+            }
             src.start_log();
             let r = sess.parse(addr, tracked);
             let log = src.take_log();
@@ -633,6 +880,16 @@ impl Graph {
         for (s, edges) in added {
             self.set_edges(s, &edges, &mut st);
         }
+        for d in list_deltas {
+            let s = d.slot;
+            if self.nodes[s as usize].live && self.apply_list(d, &mut st) {
+                st.changed += 1;
+                act.changed.push(s);
+                let h = self.history.entry(s).or_default();
+                h.last_changed = round;
+                h.changes += 1;
+            }
+        }
         for (s, edges) in reparsed {
             if self.nodes[s as usize].live && self.set_edges(s, &edges, &mut st) {
                 st.changed += 1;
@@ -714,4 +971,13 @@ impl Graph {
         let fp: usize = self.footprint.values().map(|v| v.capacity() * 4 + 32).sum();
         (nodes + edges + map + fp) as u64
     }
+}
+
+/// Hash of a run of words (FNV-style, rotated).
+pub fn hash_words(w: &[u64]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for &x in w {
+        h = (h ^ x).wrapping_mul(0x0000_0100_0000_01b3).rotate_left(31);
+    }
+    h
 }

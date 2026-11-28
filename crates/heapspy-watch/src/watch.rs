@@ -193,6 +193,9 @@ fn run(
     let t0 = Instant::now();
     let mut g = Graph::full_walk(sess, src);
     g.mask = !a.no_mask;
+    g.list_offsets = cpython::offsets_for(src, rt)
+        .ok()
+        .map(|o| (o.list_ob_item, o.list_allocated));
     let walk = t0.elapsed();
     let walk_bytes = src.bytes.load(Ordering::Relaxed) - b0;
     let t0 = Instant::now();
@@ -418,7 +421,12 @@ fn round(
         src.refused.load(Ordering::Relaxed),
     );
     src.invalidate();
-    let ch = det.changes(src, src)?;
+    let ch = {
+        let gr: &Graph = g;
+        let masker = |p: u64, w: &mut [u64]| gr.mask_words(p, w);
+        let mask: crate::detect::Mask<'_> = if gr.mask { Some(&masker) } else { None };
+        det.changes(src, src, mask)?
+    };
     let detect_ms = t.elapsed().as_secs_f64() * 1e3;
     let forced = if a.detect == Detect::Pooldiff {
         let mut f = g.containers();
@@ -430,7 +438,7 @@ fn round(
     let n1 = src.nanos.load(Ordering::Relaxed);
     let tp = Instant::now();
     let mut act = Activity::default();
-    let st = g.patch(sess, src, &ch.dirty_pages, &forced, &mut act);
+    let st = g.patch(sess, src, &ch.dirty_pages, &ch.given, &forced, &mut act);
     let patch_ms = tp.elapsed().as_secs_f64() * 1e3;
     let reads_ms = (src.nanos.load(Ordering::Relaxed) - n1) as f64 / 1e6;
     Ok((
