@@ -1,0 +1,16 @@
+{"shape": "cold", "mode": "none", "msgs_per_s": 536173.7142857143}
+{"shape": "cold", "mode": "noop", "msgs_per_s": 526427.4285714285, "created_per_s": 0.0, "destroyed_per_s": 0.0}
+{"shape": "cold", "mode": "count", "msgs_per_s": 510939.4285714286, "created_per_s": 12325364.076923076, "destroyed_per_s": 12325309.23076923}
+{"shape": "cold", "mode": "ring", "msgs_per_s": 440064.0, "created_per_s": 10501633.384615384, "destroyed_per_s": 10501585.461538462}
+{"shape": "hot", "mode": "none", "msgs_per_s": 249270.85714285713}
+{"shape": "hot", "mode": "noop", "msgs_per_s": 249910.85714285713, "created_per_s": 0.0, "destroyed_per_s": 0.0}
+{"shape": "hot", "mode": "count", "msgs_per_s": 244388.57142857142, "created_per_s": 6269555.853957021, "destroyed_per_s": 6269510.773566472}
+{"shape": "hot", "mode": "ring", "msgs_per_s": 210651.42857142858, "created_per_s": 5367988.538461538, "destroyed_per_s": 5367937.076923077}
+{"shape": "cold", "mode": "none", "msgs_per_s": 512256.0}
+{"shape": "cold", "mode": "noop", "msgs_per_s": 523702.85714285716, "created_per_s": 0.0, "destroyed_per_s": 0.0}
+{"shape": "cold", "mode": "count", "msgs_per_s": 524251.4285714286, "created_per_s": 12532862.846153846, "destroyed_per_s": 12532812.461538462}
+{"shape": "cold", "mode": "ring", "msgs_per_s": 399250.28571428574, "created_per_s": 9617832.692307692, "destroyed_per_s": 9617786.461538462}
+{"shape": "hot", "mode": "none", "msgs_per_s": 248594.2857142857}
+{"shape": "hot", "mode": "noop", "msgs_per_s": 235520.0, "created_per_s": 0.0, "destroyed_per_s": 0.0}
+{"shape": "hot", "mode": "count", "msgs_per_s": 242377.14285714287, "created_per_s": 6223052.876781954, "destroyed_per_s": 6222995.035077148}
+{"shape": "hot", "mode": "ring", "msgs_per_s": 225097.14285714287, "created_per_s": 5780385.384615385, "destroyed_per_s": 5780334.384615385}

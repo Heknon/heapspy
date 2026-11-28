@@ -16,8 +16,13 @@ pauses the process 25–43 s. The watcher walks it once while it runs
 cold heap with kernel write tracking (7% of a core at 1 s rounds, 18% at
 0.25 s), matching a fresh walk of the stopped process to within one object.
 Without kernel help, hashing every page costs ~450 ms per round. When most
-of the heap changes every second (the hot workload), a round costs ~12 s:
-the single-threaded watcher handles ~200–300k object changes per second.
+of the heap changes every second (the hot workload), a round costs ~14 s on
+one thread and **~6 s with `--workers 3`** (2.4× on 3 cores; ~150k → ~280k
+objects re-read per second); the full walk drops from 39 to 26 s. CPython
+3.13's object-creation hooks were measured too: they would only replace the
+"find new objects" step (2–14% of a round), cost the target 10–22% of its
+throughput once they record addresses, and say nothing about mutations or
+the glibc native heap.
 
 Two recordings are in this directory:
 
@@ -118,11 +123,21 @@ here with an explanation. Three other detectors were measured:
    the page is re-read. CPython writes reference counts even when it only
    reads an object, and a collection rewrites GC links, so this removes
    most written pages (see the results).
-3. **Dominators** run on demand from the cached graph with the analyzer's
+3. **Parallelism** (`--workers N`, default cores − 2, at most 8; 0 = one
+   thread). Walker parses go to N worker threads, each with its own walker
+   session over the shared memory source (type ids are mapped back through
+   type object addresses; workers also compute each object's footprint).
+   The read-only phases of a round run on short-lived scoped threads
+   (`par.rs`): the bulk page fetch, the per-page mask/slice filter, the
+   header checks of candidates, and resolving new edge targets to slots.
+   Everything that writes the graph (allocating nodes, the page index,
+   in-degrees, the sweep) stays on one thread, in the same order as the
+   single-threaded code, so results do not depend on N.
+4. **Dominators** run on demand from the cached graph with the analyzer's
    Lengauer–Tarjan code (`heapspy_analyzer::dominators`, made public). The
    graph is copied into CSR form on the round's thread and solved on another
    thread, so rounds keep going.
-4. **Verification** (`--verify`): `SIGSTOP` the target, run one catch-up
+5. **Verification** (`--verify`): `SIGSTOP` the target, run one catch-up
    round, take a fresh full walk, compare, `SIGCONT`.
 
 Things found while making the incremental graph match a fresh walk, kept in
@@ -314,7 +329,110 @@ when two graphs exist).
 The hot heap is the limit of a single thread: rounds take ~12 s because
 each one faces ~12 s of mutations (about 240k records changed per second
 and as many new ints and floats). The watcher handles about 200–300k object
-changes per second; parallel re-parsing is the next step there.
+changes per second; section 4 parallelizes it.
+
+### 4. Parallel rounds and the hot heap
+
+Same 1 GiB workloads, `uffdwp`, the watcher pinned to CPUs 1–3 (the target
+on CPU 0), `--workers 0..3`. Hot runs last 100 s (7–16 rounds after the
+full walk), so round times are medians. "Parse only" is the first version,
+where only walker parses ran on the workers; "all" adds the parallel page
+fetch, filter, header checks and edge resolution. Raw data:
+`poc-results/4-parallel/`.
+
+| hot heap, 1 s | full walk s | round (parse only) | round (all) | objects re-read / s | watcher CPU |
+|---|---:|---:|---:|---:|---:|
+| 0 workers | 39.1 | 13.6 s | 14.2 s | 150k | 98% |
+| 1 worker | 44.2 | 13.3 s | 13.2 s | 160k | 98% |
+| 2 workers | 34.8 | 14.8 s ¹ | 8.1 s | 231k | 144% |
+| 3 workers | 26.1 | 8.2 s | **6.0 s** | 278k | 174% |
+
+¹ Three rounds only; one slow round. The 100 s runs replace it.
+
+Where a hot round's time goes (median ms per phase, "all" version):
+
+| phase | 0 workers | 3 workers | speedup | runs on |
+|---|---:|---:|---:|---|
+| page fetch (reads) | 543 | 542 | 1.0× | threads (bound by the kernel copy) |
+| filter (mask, slices) | 1,601 | 982 | 1.6× | threads |
+| header checks | 865 | 414 | 2.1× | threads |
+| walker parses | 6,596 | 1,863 | 3.5× | workers |
+| footprint bookkeeping | 1,984 | 1,032 | 1.9× | one thread (footprints computed on workers) |
+| new objects | 532 | 324 | 1.6× | workers + one thread |
+| edges | 2,047 | 993 | 2.1× | threads (resolve) + one thread (in-degrees) |
+| sweep | 242 | 128 | — | one thread |
+| **round** | **14,238** | **6,002** | **2.4×** | |
+
+On the cold heap rounds are already short and change little: 36 → 28 ms
+(parse only) → 22 ms (all) at 0.25 s, at 17–19% of a core either way. The
+target's messages/s with the watcher on stayed within the noise (±5% cold,
+up to ±18% between "off" windows on the hot runs), but its minor faults grow
+with the round rate: each round re-arms write protection on every page it
+saw written (hot: 14.6k/s at 0 workers, 34.3k/s at 3 workers, which runs
+2.3× more rounds).
+
+What keeps it from scaling further on 3 cores, by Amdahl: the writing
+phases (footprint index, in-degrees, node allocation, sweep) are ~2 s of
+the 6 s round and do not parallelize without sharding the graph; the page
+fetch is bounded by `process_vm_readv` copying ~1.3 GiB per round. More
+cores would mostly shrink the parse share (1.9 s). Shorter rounds also see
+fewer changes (1.95M re-reads per round at 14 s, 1.55M at 6 s: an object
+changed twice in one round is read once). Rounds run back to back, so on this
+workload the graph is always one round old: ~6 s stale with 3 workers,
+~14 s with one thread. Keeping up at 1 s would take another ~6× of
+throughput, which no number of cores here gives; it needs less work per
+change (object-level deltas, milestone 2), not more threads.
+
+Correctness with 3 workers (300 MiB hot heap, stopped and compared after
+30 s): 4,113,618 vs 4,113,670 objects, 0 only in the incremental graph, 52
+only in the fresh walk, 0 differing edges or sizes between common objects,
+top-20 retained sizes identical. Earlier single-thread hot runs showed the
+same kind of gap (57 of 13.6M): objects created between the catch-up
+round's reads.
+
+Memory grows with the workers (each has a walker session and page cache):
+4.5 → 5.3 GiB RSS during hot rounds at 0 → 3 workers.
+
+### 5. CPython 3.13 object hooks (`PyRefTracer`)
+
+Could the interpreter tell the watcher what changed instead? 3.13 added
+`PyRefTracer_SetTracer`: a C callback on every object creation and
+destruction. `examples/realtime-watch/reftrace/` is a small extension with
+three modes: an empty callback (`noop`), counters (`count`), and a 1M-entry
+ring of `(address, event)` that a watcher would drain (`ring`).
+`reftrace/measure.py` runs the workload under each (300 MiB, 2 × 15 s per
+mode; raw data in `poc-results/4-parallel/reftrace.json`):
+
+| mode | cold msgs/s | hot msgs/s | events/s (create + destroy) |
+|---|---:|---:|---:|
+| none | 512–536k | 249k | — |
+| noop | 523–526k (~0%) | 236–250k (0 to −5%) | — |
+| count | 511–524k (−1 to −2%) | 242–244k (−2%) | 24.9M cold / 12.5M hot |
+| ring | 399–440k (−18 to −22%) | 211–225k (−10 to −15%) | 19–21M cold / 11M hot |
+
+- **The volume is the problem.** The workload creates and destroys ~6–12M
+  objects per second, almost all temporaries that die within the same
+  message. A 1M-entry ring wraps in ~0.1 s, so a watcher polling every
+  second would have to drain a ~100–200 MB ring, or the callback would have
+  to filter (for example, ignore objects destroyed before the next round),
+  which is more work on the target's hot path.
+- **It replaces only one step.** Creations tell the watcher where new
+  objects are: the "new objects" step, 2% of a cold round, 6–8% of a hot
+  one, 14% under a heavy leak. And a creation event arrives before the
+  object has its contents, so it still has to be parsed later. Hooks say
+  nothing about **mutations** of existing objects (a dict value replaced,
+  a list appended to), which is where most of a round goes, and nothing about
+  the **glibc native heap** (`malloc` from C extensions, buffers, numpy
+  data) that heapspy also reads: that needs page-level change tracking
+  whatever the interpreter reports.
+- **Destroy events** would replace the header liveness checks (0.4–0.9 s of
+  a hot round), but only for Python objects, and at the same per-event
+  cost.
+
+Verdict: write tracking (uffdwp here, soft-dirty or a write watch on
+Windows) remains the detector; `PyRefTracer` is not worth its 10–22% target
+cost for this, except perhaps as an opt-in "exact allocation log" mode on a
+filtered set of types.
 
 ## How the optimization rounds went
 
@@ -442,11 +560,10 @@ re-parsing whole objects on changed pages (item 2) and by dominator solves
 second, any page-level scheme re-reads most of the heap each round, and only
 object-level deltas (item 2) or interpreter logs (item 6) change that.
 
-8. **Parallel re-parsing.** On the hot heap the watcher is CPU-bound in
-   one thread (parse ~35%, filtering ~15%, edges ~15%). Parsing candidates
-   is independent per object: worker threads, each with its own walker
-   session (type ids mapped through type addresses), feeding one thread that
-   patches the graph [inf].
+8. **Parallel re-parsing** — done, see results section 4: 2.4× on 3
+   cores for hot rounds, 1.5× for the full walk. The next step there is
+   sharding the graph's writing phases (footprint index, in-degrees) by
+   slot range so they parallelize too; they are ~40% of a parallel round.
 
 ## Caveats
 

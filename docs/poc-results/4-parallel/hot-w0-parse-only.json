@@ -1,0 +1,461 @@
+{
+ "args": {
+  "heap_mb": 1024,
+  "shape": "hot",
+  "leak_per_s": 50,
+  "burst_every": 0,
+  "uffd_wp": true,
+  "no_mask": false,
+  "watch_args": "--workers 0",
+  "hs_cpus": "1-3",
+  "interval": 1.0,
+  "duration": 45.0,
+  "detect": "uffdwp",
+  "dominators_every": 0,
+  "frame_min_share": null,
+  "off_seconds": 6.0,
+  "baseline": false,
+  "verify": false,
+  "frames": null,
+  "out": "/tmp/claude-0/-home-user-heapspy/eb077882-de75-5ce9-87b7-862bf086cde3/scratchpad/matrix5/hot-w0.json",
+  "pin": true,
+  "python": "/usr/local/bin/python3",
+  "bin": "/tmp/claude-0/-home-user-heapspy/eb077882-de75-5ce9-87b7-862bf086cde3/scratchpad/par"
+ },
+ "workload": {
+  "pid": 1676,
+  "records": 1000000,
+  "rss_mb": 1038.0,
+  "build_s": 6.010493755340576
+ },
+ "off_before": {
+  "seconds": 6.000333547592163,
+  "msgs_per_s_mean": 241664.0,
+  "msgs_per_s": [
+   247296,
+   238336,
+   229888,
+   240128,
+   252672
+  ],
+  "minflt_per_s": 33.498137796132696
+ },
+ "watch_stderr": "CPython 3.13.18 in python3.13\nfull walk phases: gc lists 398 ms, namespaces 360 ms, parse 21603 ms, graph 12443 ms, edges 4203 ms\nfull walk done at 1795872726.459: 13339405 objects, 26644990 edges in 39.13 s, 4277 MiB read; detector baseline 24 ms; dominators 2873 ms; graph 1738 MiB\nround   1: dirty  207920/270003  pages, re-read 5983993, +171188 -36 objects, 1830.6 MiB read, 23526.3 ms\nround   2: dirty  207702/270003  pages, re-read 1995542, +198399 -43 objects, 1636.0 MiB read, 13910.5 ms\nround   3: dirty  207666/270003  pages, re-read 1924899, +184332 -16 objects, 1635.6 MiB read, 13226.2 ms\n",
+ "watch": {
+  "detect": "uffdwp",
+  "dominators_end": {
+   "objects": 13357806,
+   "prepare_ms": 1032.316736,
+   "total_ms": 3178.4381169999997
+  },
+  "dominators_ms": [
+   3178.4381169999997
+  ],
+  "full_walk": {
+   "baseline_ms": 23.796428000000002,
+   "dominators_ms": 2873.1121399999997,
+   "edges": 26644990,
+   "graph_mb": 1737.9771347045898,
+   "objects": 13339405,
+   "walk_bytes": 4484255394,
+   "walk_s": 39.134471938,
+   "watcher_maxrss_mb": 3681.48828125
+  },
+  "graph_mb": 1775.9157676696777,
+  "interval_s": 1.0,
+  "mask": true,
+  "per_round": {
+   "added": {
+    "max": 198399.0,
+    "mean": 191365.5,
+    "p50": 198399.0
+   },
+   "bytes_read_mb": {
+    "max": 1635.9762077331543,
+    "mean": 1635.7693729400635,
+    "p50": 1635.9762077331543
+   },
+   "candidates": {
+    "max": 3746525.0,
+    "mean": 3697661.0,
+    "p50": 3746525.0
+   },
+   "detect_ms": {
+    "max": 78.539451,
+    "mean": 65.0606375,
+    "p50": 78.539451
+   },
+   "dirty_pages": {
+    "max": 207702.0,
+    "mean": 207684.0,
+    "p50": 207702.0
+   },
+   "dirty_share": {
+    "max": 0.7692581193542294,
+    "mean": 0.7691914534282953,
+    "p50": 0.7692581193542294
+   },
+   "first_round": {
+    "added": 171188,
+    "freed": 36,
+    "reparsed": 5983993,
+    "round_ms": 23526.313516
+   },
+   "freed": {
+    "max": 43.0,
+    "mean": 29.5,
+    "p50": 43.0
+   },
+   "heap_pages": {
+    "max": 270003.0,
+    "mean": 270003.0,
+    "p50": 270003.0
+   },
+   "late_ms": {
+    "max": 35512.445603,
+    "mean": 29057.151873000003,
+    "p50": 35512.445603
+   },
+   "parse_patch_ms": {
+    "max": 13250.381545,
+    "mean": 12895.006109500002,
+    "p50": 13250.381545
+   },
+   "pools_changed": {
+    "max": 0.0,
+    "mean": 0.0,
+    "p50": 0.0
+   },
+   "read_calls": {
+    "max": 211529.0,
+    "mean": 211414.5,
+    "p50": 211529.0
+   },
+   "reads_ms": {
+    "max": 608.491381,
+    "mean": 608.2693315,
+    "p50": 608.491381
+   },
+   "refcount_only_pages": {
+    "max": 41829.0,
+    "mean": 41825.0,
+    "p50": 41829.0
+   },
+   "reparsed": {
+    "max": 1995542.0,
+    "mean": 1960220.5,
+    "p50": 1995542.0
+   },
+   "round_ms": {
+    "max": 13910.455612,
+    "mean": 13568.3370815,
+    "p50": 13910.455612
+   },
+   "target_minflt": {
+    "max": 207673.0,
+    "mean": 207670.0,
+    "p50": 207673.0
+   }
+  },
+  "pid": 1676,
+  "refused_reads_total": 0,
+  "rounds": 3,
+  "verify": null,
+  "watch_cpu_s": 50.32609799999999,
+  "watch_cpu_share": 0.9726952572043196,
+  "watch_wall_s": 51.738812981,
+  "watcher_maxrss_mb": 5029.9609375
+ },
+ "rounds": [
+  {
+   "round": 1,
+   "t": 24.526482691,
+   "unix": 1795872751.1312366,
+   "detect": {
+    "heap_pages": 270003,
+    "dirty_pages": 207920,
+    "refcount_only_pages": 0,
+    "pools": 0,
+    "pools_changed": 0,
+    "untracked_pages": 0,
+    "ms": 16.392021
+   },
+   "patch": {
+    "candidates": 9778451,
+    "reparsed": 5983993,
+    "changed": 2003345,
+    "added": 171188,
+    "freed": 36,
+    "dropped_unreachable": 187320,
+    "added_bytes": 4362512,
+    "freed_bytes": 1088,
+    "edges_added": 3036314,
+    "edges_removed": 2016268,
+    "not_objects": 317,
+    "refcount_only_pages": 0,
+    "torn": 0,
+    "unchanged_on_changed_pages": 0,
+    "lists_incremental": 2,
+    "list_slots_read": 1004096,
+    "cand_slice": 0,
+    "leaf_checks": 3794422,
+    "cand_first": 9776301,
+    "cand_reader": 2132708,
+    "reader_pages": 148047,
+    "max_readers": 375,
+    "parallel_parses": 0,
+    "phase_ms": {
+     "filter": 2130.097989,
+     "live": 1736.635203,
+     "lists": 0.0,
+     "parse": 11381.309744999997,
+     "footprint": 4625.127163000002,
+     "roots": 5.1477509999999995,
+     "new_objects": 582.215112,
+     "edges": 2790.4517640000004,
+     "sweep": 257.349856
+    }
+   },
+   "ms": {
+    "detect_ms": 16.404205,
+    "reads_ms": 672.179265,
+    "parse_patch_ms": 22837.729144,
+    "round_ms": 23526.313516
+   },
+   "bytes_read": 1919574261,
+   "read_calls": 254463,
+   "refused_reads": 0,
+   "objects": 13323237,
+   "watcher_cpu_s": 65.339646,
+   "watcher_maxrss_mb": 4182.51953125,
+   "graph_mb": 1756.821876525879,
+   "target_minflt": 207711,
+   "target_cpu_ticks": 2435,
+   "late_ms": 0.16625299999999998
+  },
+  {
+   "round": 2,
+   "t": 38.51231694,
+   "unix": 1795872765.1170707,
+   "detect": {
+    "heap_pages": 270003,
+    "dirty_pages": 207702,
+    "refcount_only_pages": 0,
+    "pools": 0,
+    "pools_changed": 0,
+    "untracked_pages": 0,
+    "ms": 51.576782
+   },
+   "patch": {
+    "candidates": 3746525,
+    "reparsed": 1995542,
+    "changed": 1978699,
+    "added": 198399,
+    "freed": 43,
+    "dropped_unreachable": 172223,
+    "added_bytes": 4961948,
+    "freed_bytes": 1812,
+    "edges_added": 2006752,
+    "edges_removed": 1996551,
+    "not_objects": 129,
+    "refcount_only_pages": 41821,
+    "torn": 0,
+    "unchanged_on_changed_pages": 6561609,
+    "lists_incremental": 1,
+    "list_slots_read": 3850,
+    "cand_slice": 2572725,
+    "leaf_checks": 1750940,
+    "cand_first": 170978,
+    "cand_reader": 1006392,
+    "reader_pages": 58863,
+    "max_readers": 65,
+    "parallel_parses": 0,
+    "phase_ms": {
+     "filter": 1507.1191239999998,
+     "live": 699.223557,
+     "lists": 0.0,
+     "parse": 6995.008623,
+     "footprint": 1942.1286730000002,
+     "roots": 7.937291000000001,
+     "new_objects": 555.043214,
+     "edges": 1927.235504,
+     "sweep": 225.135574
+    }
+   },
+   "ms": {
+    "detect_ms": 51.581824,
+    "reads_ms": 608.491381,
+    "parse_patch_ms": 13250.381545,
+    "round_ms": 13910.455612
+   },
+   "bytes_read": 1715445388,
+   "read_calls": 211529,
+   "refused_reads": 0,
+   "objects": 13349370,
+   "watcher_cpu_s": 79.185185,
+   "watcher_maxrss_mb": 4182.51953125,
+   "graph_mb": 1756.821876525879,
+   "target_minflt": 207667,
+   "target_cpu_ticks": 1382,
+   "late_ms": 22601.858143
+  },
+  {
+   "round": 3,
+   "t": 51.738666301,
+   "unix": 1795872778.34342,
+   "detect": {
+    "heap_pages": 270003,
+    "dirty_pages": 207666,
+    "refcount_only_pages": 0,
+    "pools": 0,
+    "pools_changed": 0,
+    "untracked_pages": 0,
+    "ms": 78.53643100000001
+   },
+   "patch": {
+    "candidates": 3648797,
+    "reparsed": 1924899,
+    "changed": 1894991,
+    "added": 184332,
+    "freed": 16,
+    "dropped_unreachable": 175880,
+    "added_bytes": 4530336,
+    "freed_bytes": 460,
+    "edges_added": 1915847,
+    "edges_removed": 1911445,
+    "not_objects": 140,
+    "refcount_only_pages": 41829,
+    "torn": 7,
+    "unchanged_on_changed_pages": 6683013,
+    "lists_incremental": 1,
+    "list_slots_read": 705,
+    "cand_slice": 2483598,
+    "leaf_checks": 1723882,
+    "cand_first": 197555,
+    "cand_reader": 971404,
+    "reader_pages": 58718,
+    "max_readers": 65,
+    "parallel_parses": 0,
+    "phase_ms": {
+     "filter": 1663.574254,
+     "live": 691.933847,
+     "lists": 0.0,
+     "parse": 6427.415084000001,
+     "footprint": 1847.183756,
+     "roots": 6.287502,
+     "new_objects": 512.388387,
+     "edges": 1770.641245,
+     "sweep": 228.19989700000002
+    }
+   },
+   "ms": {
+    "detect_ms": 78.539451,
+    "reads_ms": 608.047282,
+    "parse_patch_ms": 12539.630674000002,
+    "round_ms": 13226.218551
+   },
+   "bytes_read": 1715011624,
+   "read_calls": 211300,
+   "refused_reads": 0,
+   "objects": 13357806,
+   "watcher_cpu_s": 92.30585200000002,
+   "watcher_maxrss_mb": 4182.51953125,
+   "graph_mb": 1756.821876525879,
+   "target_minflt": 207673,
+   "target_cpu_ticks": 1310,
+   "late_ms": 35512.445603
+  }
+ ],
+ "on": {
+  "msgs_per_s_mean": 228626.96296296295,
+  "msgs_per_s": [
+   167936,
+   241408,
+   232704,
+   221952,
+   242944,
+   241920,
+   241152,
+   238848,
+   241152,
+   243456,
+   222720,
+   234496,
+   217088,
+   231680,
+   196352,
+   225280,
+   231168,
+   227840,
+   221440,
+   235264,
+   216320,
+   237056,
+   239616,
+   228864,
+   228096,
+   227328,
+   238848
+  ],
+  "minflt_per_s": 15263.016302018896
+ },
+ "during_full_walk": {
+  "msgs_per_s_mean": 239147.70731707316,
+  "msgs_per_s": [
+   246784,
+   217600,
+   245760,
+   237824,
+   234496,
+   253696,
+   240384,
+   238592,
+   230656,
+   244480,
+   251136,
+   226560,
+   242176,
+   240128,
+   251136,
+   233472,
+   241408,
+   244992,
+   253440,
+   230656,
+   248320,
+   251136,
+   244480,
+   192512,
+   238336,
+   234240,
+   208384,
+   252416,
+   252928,
+   248064,
+   239360,
+   220672,
+   237056,
+   241664,
+   235520,
+   238592,
+   244480,
+   243200,
+   245248,
+   237824,
+   245248
+  ]
+ },
+ "watch_wall_s": 98.15975069999695,
+ "off_after": {
+  "seconds": 6.000422954559326,
+  "msgs_per_s_mean": 214579.2,
+  "msgs_per_s": [
+   198656,
+   227328,
+   192768,
+   242432,
+   211712
+  ],
+  "minflt_per_s": 2.8331336188697867
+ }
+}
