@@ -2703,6 +2703,17 @@ impl Walker<'_> {
         self.stats
     }
 
+    /// Render an edge label with this walk's string table.
+    pub(super) fn render_label(&self, l: EdgeLabel) -> String {
+        l.render(|id| Ok(self.out.string(id).unwrap_or("?")))
+            .unwrap_or_else(|_| "?".into())
+    }
+
+    /// Text of a str object (at most `max` characters).
+    pub(super) fn str_text(&self, addr: u64, max: usize) -> Option<String> {
+        self.read_str(addr, max).map(|(s, _)| s)
+    }
+
     /// The key under which dict `d` holds `v`, if it is a str.
     pub(super) fn dict_key_for(&self, d: u64, v: u64) -> Option<String> {
         let entries = self.dict_entries(d).ok()?;

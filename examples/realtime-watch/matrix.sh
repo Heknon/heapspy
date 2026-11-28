@@ -18,3 +18,12 @@ for shape in cold hot; do
     run "$shape-pooldiff-5" --shape "$shape" --interval 5 --duration 40 --detect pooldiff
 done
 run cold-softdirty-1 --shape cold --interval 1 --duration 10 --detect softdirty --off-seconds 3
+
+# Write tracking (userfaultfd async write-protect; needs Linux 6.7+), with
+# and without the refcount mask. The workload registers its heap itself.
+for shape in cold hot; do
+    run "$shape-uffdwp-1" --shape "$shape" --interval 1 --duration 30 --detect uffdwp --uffd-wp --verify
+    run "$shape-uffdwp-nomask-1" --shape "$shape" --interval 1 --duration 30 --detect uffdwp --uffd-wp --no-mask --verify
+    run "$shape-uffdwp-0.25" --shape "$shape" --interval 0.25 --duration 20 --detect uffdwp --uffd-wp --verify
+    run "$shape-uffdwp-5" --shape "$shape" --interval 5 --duration 40 --detect uffdwp --uffd-wp
+done

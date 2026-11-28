@@ -16,6 +16,7 @@ anyhow.workspace = true
 clap.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+heapspy-alloc.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc.workspace = true

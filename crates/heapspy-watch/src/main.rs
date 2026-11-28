@@ -13,6 +13,8 @@ mod dom;
 #[cfg(target_os = "linux")]
 mod graph;
 #[cfg(target_os = "linux")]
+mod serve;
+#[cfg(target_os = "linux")]
 mod source;
 #[cfg(target_os = "linux")]
 mod watch;

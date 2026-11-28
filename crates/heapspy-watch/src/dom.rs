@@ -18,6 +18,44 @@ pub struct DomResult {
     /// The super-root's dense id.
     pub root: u32,
     pub round: u32,
+    /// Children in the dominator tree: those of `v` are
+    /// `kids[kids_start[v]..kids_start[v + 1]]`.
+    pub kids_start: Vec<u32>,
+    pub kids: Vec<u32>,
+}
+
+impl DomResult {
+    pub fn children(&self, v: u32) -> &[u32] {
+        &self.kids[self.kids_start[v as usize] as usize..self.kids_start[v as usize + 1] as usize]
+    }
+
+    /// Dense id of a graph slot, if the slot is the object this result saw.
+    pub fn dense(&self, g: &Graph, slot: u32) -> Option<u32> {
+        let v = *self.dense_of.get(slot as usize)?;
+        (v != NONE && self.addr_of[v as usize] == g.nodes[slot as usize].addr).then_some(v)
+    }
+}
+
+fn children_index(idom: &[u32]) -> (Vec<u32>, Vec<u32>) {
+    let n = idom.len();
+    let mut start = vec![0u32; n + 1];
+    for &p in idom {
+        if p != NONE {
+            start[p as usize + 1] += 1;
+        }
+    }
+    for i in 0..n {
+        start[i + 1] += start[i];
+    }
+    let mut fill = start.clone();
+    let mut kids = vec![0u32; start[n] as usize];
+    for (v, &p) in idom.iter().enumerate() {
+        if p != NONE {
+            kids[fill[p as usize] as usize] = v as u32;
+            fill[p as usize] += 1;
+        }
+    }
+    (start, kids)
 }
 
 /// The graph as the dominator solver needs it, copied out of [`Graph`] so
@@ -88,7 +126,10 @@ impl Prepared {
     pub fn solve(self) -> DomResult {
         let d = dominators(&self.csr, self.root);
         let (ret, count) = retained(&d, |v| self.sizes[v as usize]);
+        let (kids_start, kids) = children_index(&d.idom);
         DomResult {
+            kids_start,
+            kids,
             dense_of: self.dense_of,
             slot_of: self.slot_of,
             addr_of: self.addr_of,
@@ -168,26 +209,20 @@ pub fn layout(
     min_share: f64,
     max: usize,
 ) -> Layout {
-    let n = d.idom.len();
-    // Children lists of the dominator tree, by counting sort.
-    let mut start = vec![0u32; n + 1];
-    for &p in &d.idom {
-        if p != NONE {
-            start[p as usize + 1] += 1;
-        }
-    }
-    for i in 0..n {
-        start[i + 1] += start[i];
-    }
-    let mut fill = start.clone();
-    let mut kids = vec![0u32; start[n] as usize];
-    for (v, &p) in d.idom.iter().enumerate() {
-        if p != NONE {
-            kids[fill[p as usize] as usize] = v as u32;
-            fill[p as usize] += 1;
-        }
-    }
-    let total = d.retained[d.root as usize].max(1);
+    layout_from(g, d, sess, d.root, min_share, max)
+}
+
+/// [`layout`] of the dominator subtree under dense node `start`, for
+/// zooming in: `min_share` is relative to what `start` retains.
+pub fn layout_from(
+    g: &Graph,
+    d: &DomResult,
+    sess: &Session<'_, '_>,
+    start: u32,
+    min_share: f64,
+    max: usize,
+) -> Layout {
+    let total = d.retained[start as usize].max(1);
     let min = (total as f64 * min_share) as u64;
     let root_labels: FastMap<u32, String> =
         g.roots.iter().map(|(s, _, l)| (*s, l.clone())).collect();
@@ -206,7 +241,7 @@ pub fn layout(
     };
     // Best-first by retained size.
     let mut heap = std::collections::BinaryHeap::new();
-    heap.push((d.retained[d.root as usize], d.root, NONE));
+    heap.push((d.retained[start as usize], start, NONE));
     while let Some((ret, v, parent)) = heap.pop() {
         if out.nodes.len() >= max {
             break;
@@ -217,32 +252,7 @@ pub fn layout(
             let slot = d.slot_of[v as usize];
             let node = &g.nodes[slot as usize];
             let ty = g.type_name(node.type_id).to_string();
-            let mut label = root_labels.get(&slot).cloned().unwrap_or_default();
-            if label.is_empty() && parent == d.root {
-                // Held by several roots (a module dict is held by its module
-                // and by every frame running in it): name it after a module
-                // root that points at it.
-                if let Some((_, _, l)) = g.roots.iter().find(|(r, k, _)| {
-                    *k == heapspy_snapshot::RootKind::ModuleDict
-                        && g.nodes[*r as usize].edges.contains(&slot)
-                }) {
-                    let m = l
-                        .strip_prefix("sys.modules['")
-                        .and_then(|x| x.strip_suffix("']"))
-                        .unwrap_or(l);
-                    label = format!("{m} globals");
-                }
-            }
-            if label.is_empty() && parent != NONE && parent != d.root {
-                let ps = d.slot_of[parent as usize];
-                let pn = &g.nodes[ps as usize];
-                if g.type_name(pn.type_id) == "dict" {
-                    if let Some(k) = sess.dict_key_for(pn.addr, node.addr) {
-                        label = k;
-                    }
-                }
-            }
-            (label, ty)
+            (node_label(g, d, sess, v, &root_labels), ty)
         };
         out.shown.insert(v, out.nodes.len());
         out.nodes.push(FrameNode {
@@ -256,7 +266,7 @@ pub fn layout(
         });
         // Children: big ones are candidates, small ones go into aggregates.
         let mut small: FastMap<u32, (u64, u64)> = FastMap::default();
-        for &c in &kids[start[v as usize] as usize..start[v as usize + 1] as usize] {
+        for &c in d.children(v) {
             let r = d.retained[c as usize];
             if r >= min {
                 heap.push((r, c, v));
@@ -289,6 +299,45 @@ pub fn layout(
     out
 }
 
+/// A short name for dense node `v`: its root label, the module whose
+/// globals it is, or the key its dominator holds it under.
+pub fn node_label(
+    g: &Graph,
+    d: &DomResult,
+    sess: &Session<'_, '_>,
+    v: u32,
+    root_labels: &FastMap<u32, String>,
+) -> String {
+    let slot = d.slot_of[v as usize];
+    let node = &g.nodes[slot as usize];
+    let parent = d.idom[v as usize];
+    let mut label = root_labels.get(&slot).cloned().unwrap_or_default();
+    if label.is_empty() && parent == d.root {
+        // Held by several roots (a module dict is held by its module and by
+        // every frame running in it): name it after a module root that
+        // points at it.
+        if let Some((_, _, l)) = g.roots.iter().find(|(r, k, _)| {
+            *k == heapspy_snapshot::RootKind::ModuleDict
+                && g.nodes[*r as usize].edges.contains(&slot)
+        }) {
+            let m = l
+                .strip_prefix("sys.modules['")
+                .and_then(|x| x.strip_suffix("']"))
+                .unwrap_or(l);
+            label = format!("{m} globals");
+        }
+    }
+    if label.is_empty() && parent != NONE && parent != d.root {
+        let pn = &g.nodes[d.slot_of[parent as usize] as usize];
+        if g.type_name(pn.type_id) == "dict" {
+            if let Some(k) = sess.dict_key_for(pn.addr, node.addr) {
+                label = k;
+            }
+        }
+    }
+    label
+}
+
 impl Layout {
     /// The frame node a dense id's activity counts towards: the nearest
     /// shown ancestor, or the aggregate of that ancestor's child on the path.
@@ -298,13 +347,13 @@ impl Layout {
         g: &Graph,
         mut v: u32,
         memo: &mut FastMap<u32, usize>,
-    ) -> usize {
+    ) -> Option<usize> {
         let first = v;
         let mut prev = NONE;
         loop {
             if let Some(&i) = memo.get(&v) {
                 memo.insert(first, i);
-                return i;
+                return (i != usize::MAX).then_some(i);
             }
             if let Some(&i) = self.shown.get(&v) {
                 let r = if prev != NONE {
@@ -314,11 +363,13 @@ impl Layout {
                     i
                 };
                 memo.insert(first, r);
-                return r;
+                return Some(r);
             }
             let p = d.idom[v as usize];
             if p == NONE {
-                return 0;
+                // Outside the subtree shown.
+                memo.insert(first, usize::MAX);
+                return None;
             }
             prev = v;
             v = p;
@@ -343,27 +394,31 @@ impl Layout {
         };
         // Where new slots belong: their dominator node, or their finder's.
         let mut new_home: FastMap<u32, usize> = FastMap::default();
-        let home = |s: u32, memo: &mut FastMap<u32, usize>, nh: &FastMap<u32, usize>| -> usize {
+        let root = self.shown.get(&d.root).copied();
+        let home = |s: u32, memo: &mut FastMap<u32, usize>, nh: &FastMap<u32, usize>| {
             if let Some(v) = dense(s) {
                 self.target(d, g, v, memo)
             } else {
-                nh.get(&s).copied().unwrap_or(0)
+                nh.get(&s).copied()
             }
         };
         for &s in &act.reparsed {
-            let i = home(s, &mut memo, &new_home);
-            nodes[i].reread += 1;
+            if let Some(i) = home(s, &mut memo, &new_home) {
+                nodes[i].reread += 1;
+            }
         }
         for &s in &act.changed {
-            let i = home(s, &mut memo, &new_home);
-            nodes[i].changed += 1;
+            if let Some(i) = home(s, &mut memo, &new_home) {
+                nodes[i].changed += 1;
+            }
         }
         for &(s, from) in &act.added {
             let i = if from == NONE {
-                0
+                root
             } else {
                 home(from, &mut memo, &new_home)
             };
+            let Some(i) = i else { continue };
             new_home.insert(s, i);
             nodes[i].added += 1;
             let sz = g.nodes[s as usize].size;
@@ -373,8 +428,9 @@ impl Layout {
         for &(s, sz) in &act.freed {
             let i = match d.dense_of.get(s as usize) {
                 Some(&v) if v != NONE => self.target(d, g, v, &mut memo),
-                _ => 0,
+                _ => root,
             };
+            let Some(i) = i else { continue };
             nodes[i].freed += 1;
             nodes[i].freed_bytes += sz;
             *drift.entry(i).or_default() -= sz as i64;

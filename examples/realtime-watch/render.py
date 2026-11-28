@@ -143,6 +143,10 @@ class Renderer:
         self.subtitle = subtitle
         self.layouts = [layout(f) for f in frames]
         self.t0 = frames[0]["t"]
+        # Play the rounds at their real pace, slowed or sped up so that they
+        # fill the video; the HUD shows the real time and the rate.
+        self.span = frames[-1]["t"] - self.t0
+        self.rate = self.span / seconds if seconds else 1.0
         self.f_title = font(34, True)
         self.f_sub = font(19)
         self.f_lab = font(17, True)
@@ -166,7 +170,8 @@ class Renderer:
                 k = i
         return k
 
-    def draw(self, T):
+    def draw(self, V):
+        T = V * self.rate
         im = Image.new("RGB", (W * SS, H * SS), BG)
         d = ImageDraw.Draw(im, "RGBA")
         k = self.at(T)
@@ -235,7 +240,9 @@ class Renderer:
         # Labels for the bigger or named nodes; the hub's label goes first.
         hx, hy = P("root") if "root" in pos else (CX, CY)
         placed = [(hx - HUB - 4, hy - HUB - 4, hx + 70, hy + HUB + 4)]
-        for i in order:
+        # Named holders (CACHE, LEAK, ...) get their labels first.
+        label_order = sorted(order, key=lambda i: (not (nodes[i]["label"] and ":" not in i), -nodes[i]["retained"]))
+        for i in label_order:
             n = nodes[i]
             r = R(i)
             named = bool(n["label"]) and ":" not in i
@@ -285,13 +292,15 @@ class Renderer:
             ("added / freed", f"+{count(f['added'])} / −{count(f['freed'])}"),
             ("read from the process", human(f["bytes_read"])),
             ("round took", f"{f['round_ms']:.0f} ms"),
-            ("round", f"{f['round']}  (t = {T:4.1f} s)"),
+            ("round", f"{f['round']}  (t = {T + self.t0:4.1f} s since the watch began)"),
         ]
         y = 150
         for label, val in rows:
             d.text((S(48), S(y)), val, font=self.f_stat, fill=FG)
             d.text((S(48), S(y + 32)), label, font=self.f_statl, fill=DIM)
             y += 72
+        if abs(self.rate - 1) > 0.02:
+            d.text((S(48), S(H - 258)), f"played at {self.rate:.2f}\u00d7 real time", font=self.f_small, fill=DIM)
         age = f["round"] - f["dom_round"]
         note = (f"retained sizes from the dominator tree of round {f['dom_round']}"
                 + (f" ({age} rounds ago) + bytes added/freed since" if age else ""))
@@ -307,7 +316,7 @@ class Renderer:
         # Timeline: objects and the leaking list's size.
         x0, x1, y0, y1 = 48, 560, H - 70, H - 30
         d.rectangle([S(x0), S(y0), S(x1), S(y1)], outline=(40, 46, 58), width=SS)
-        span = max(self.seconds, 1e-6)
+        span = max(self.span, 1e-6)
 
         def series(vals, col):
             pts = [(t, v) for t, v in zip(self.series_t, vals) if v is not None and t <= T]
@@ -336,6 +345,8 @@ def main():
     ap.add_argument("--title", default="heapspy · live CPython heap")
     ap.add_argument("--subtitle", default="")
     ap.add_argument("--still", type=float, default=None, help="write one PNG at this time instead")
+    ap.add_argument("--from-s", type=float, default=0, help="render only from this time (for parallel segments)")
+    ap.add_argument("--to-s", type=float, default=None, help="render only up to this time")
     a = ap.parse_args()
     frames = [json.loads(line) for line in open(a.frames)]
     if not frames:
@@ -349,8 +360,9 @@ def main():
          "-s", f"{W}x{H}", "-r", str(a.fps), "-i", "-", "-c:v", "libx264", "-preset", "slow",
          "-crf", "20", "-pix_fmt", "yuv420p", "-movflags", "+faststart", a.out],
         stdin=subprocess.PIPE)
-    n = int(a.seconds * a.fps)
-    for i in range(n):
+    i0 = int(a.from_s * a.fps)
+    n = int((a.to_s if a.to_s is not None else a.seconds) * a.fps)
+    for i in range(i0, n):
         ff.stdin.write(r.draw(i / a.fps).tobytes())
         if i % (a.fps * 5) == 0:
             print(f"{i / a.fps:.0f}s", file=sys.stderr, flush=True)

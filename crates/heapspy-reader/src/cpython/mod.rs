@@ -333,6 +333,42 @@ impl Session<'_, '_> {
         }))
     }
 
+    /// [`Session::parse_checked`] (with `check`) with each edge's label
+    /// rendered as a dump shows it (`.attr`, `['key']`, `[3]`, ...).
+    pub fn parse_labeled(
+        &mut self,
+        addr: u64,
+        tracked: bool,
+    ) -> Result<Option<(ParsedObject, Vec<String>)>> {
+        if !self.w.parse_into_capture(addr, tracked, true)? {
+            return Ok(None);
+        }
+        let Some(c) = self.w.take_capture().objects.pop() else {
+            return Ok(None);
+        };
+        let labels = c
+            .edges
+            .iter()
+            .map(|e| self.w.render_label(e.label))
+            .collect();
+        Ok(Some((
+            ParsedObject {
+                addr: c.obj.addr,
+                type_id: c.obj.type_id,
+                shallow_size: c.obj.shallow_size,
+                flags: c.obj.flags,
+                refcount: c.obj.refcount,
+                edges: c.edges.into_iter().map(|e| e.target).collect(),
+            },
+            labels,
+        )))
+    }
+
+    /// Text of the str object at `addr`, at most `max` characters.
+    pub fn str_text(&self, addr: u64, max: usize) -> Option<String> {
+        self.w.str_text(addr, max)
+    }
+
     /// The roots a dump records: `(address, kind, label)`.
     pub fn roots(&mut self) -> Result<Vec<(u64, RootKind, String)>> {
         self.w.roots_into_capture(self.runtime)?;

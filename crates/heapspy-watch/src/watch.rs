@@ -31,7 +31,7 @@ struct Args {
     /// Seconds between the starts of two rounds.
     #[arg(long, default_value_t = 1.0)]
     interval: f64,
-    /// Seconds to watch after the full walk.
+    /// Seconds to watch after the full walk (0: until killed).
     #[arg(long, default_value_t = 30.0)]
     duration: f64,
     /// How changes are found.
@@ -59,6 +59,14 @@ struct Args {
     /// and GC links masked (re-read every object on a written page).
     #[arg(long)]
     no_mask: bool,
+    /// Serve the interactive live view on this address (e.g.
+    /// 127.0.0.1:8377) between rounds.
+    #[arg(long)]
+    serve: Option<String>,
+    /// Show the values of str, int and float objects in the live view
+    /// (off by default: they can hold user data).
+    #[arg(long)]
+    show_contents: bool,
     /// Summary JSON written at the end.
     #[arg(long)]
     summary: Option<PathBuf>,
@@ -214,7 +222,16 @@ fn run(
     });
     let mut lay: Option<Layout> = None;
     let mut drift: FastMap<usize, i64> = FastMap::default();
-    if frames.is_some() {
+    let mut server = match &a.serve {
+        Some(addr) => Some(crate::serve::Server::bind(addr)?),
+        None => None,
+    };
+    let fo = heapspy_reader::cpython::frame_offsets(src, rt).ok();
+    let mut codes = FastMap::default();
+    let mut last_frame = String::from("{}");
+    let mut last_act = Activity::default();
+    let want_frames = frames.is_some() || server.is_some();
+    if want_frames {
         lay = Some(dom::layout(
             &g,
             &d,
@@ -232,10 +249,30 @@ fn run(
     let mut rounds: Vec<Round> = Vec::new();
     let mut dom_times = Vec::new();
     let mut job: Option<std::thread::JoinHandle<(DomResult, f64)>> = None;
-    while begin.elapsed().as_secs_f64() < a.duration {
+    while a.duration == 0.0 || begin.elapsed().as_secs_f64() < a.duration {
         let now = Instant::now();
-        if next > now {
-            std::thread::sleep(next - now);
+        // A server gets a slice every round even when rounds run late, so
+        // the page stays responsive when the watcher cannot keep up.
+        if next > now || server.is_some() {
+            match server.as_mut() {
+                Some(srv) => {
+                    let mut ctx = crate::serve::Ctx {
+                        g: &g,
+                        d: &d,
+                        act: &last_act,
+                        frame: &last_frame,
+                        src,
+                        fo: fo.as_ref(),
+                        runtime: rt.runtime_addr,
+                        show_contents: a.show_contents,
+                        min_share: a.frame_min_share,
+                        max_nodes: a.frame_max_nodes,
+                        codes: &mut codes,
+                    };
+                    srv.serve_until(next.max(now + Duration::from_millis(40)), sess, &mut ctx);
+                }
+                None => std::thread::sleep(next - now),
+            }
         }
         let late = Instant::now().saturating_duration_since(next);
         next += interval;
@@ -255,7 +292,7 @@ fn run(
             d = res;
             rec.ms.dominators_solve_ms = Some(solve_ms);
             dom_times.push(solve_ms);
-            if frames.is_some() {
+            if want_frames {
                 lay = Some(dom::layout(
                     &g,
                     &d,
@@ -284,21 +321,24 @@ fn run(
         rec.target_minflt = mf - minflt;
         rec.target_cpu_ticks = tc - tcpu;
         (minflt, tcpu) = (mf, tc);
-        if let (Some(f), Some(l)) = (frames.as_mut(), lay.as_ref()) {
+        if let Some(l) = lay.as_ref() {
             let nodes = l.frame(&g, &d, &act, &mut drift);
-            serde_json::to_writer(
-                &mut *f,
-                &json!({
-                    "round": rec.round, "t": rec.t, "dom_round": d.round,
-                    "objects": g.live, "dirty_pages": rec.detect.dirty_pages,
-                    "heap_pages": rec.detect.heap_pages, "bytes_read": rec.bytes_read,
-                    "reparsed": rec.patch.reparsed, "added": rec.patch.added,
-                    "freed": rec.patch.freed, "round_ms": rec.ms.round_ms,
-                    "nodes": nodes,
-                }),
-            )?;
-            writeln!(f)?;
+            let fr = json!({
+                "round": rec.round, "t": rec.t, "dom_round": d.round,
+                "objects": g.live, "dirty_pages": rec.detect.dirty_pages,
+                "heap_pages": rec.detect.heap_pages, "bytes_read": rec.bytes_read,
+                "reparsed": rec.patch.reparsed, "added": rec.patch.added,
+                "freed": rec.patch.freed, "round_ms": rec.ms.round_ms,
+                "detect": a.detect, "interval_s": a.interval,
+                "watcher_cpu": rec.watcher_cpu_s, "nodes": nodes,
+            });
+            if let Some(f) = frames.as_mut() {
+                serde_json::to_writer(&mut *f, &fr)?;
+                writeln!(f)?;
+            }
+            last_frame = fr.to_string();
         }
+        last_act = act;
         if let Some(f) = log.as_mut() {
             serde_json::to_writer(&mut *f, &rec)?;
             writeln!(f)?;

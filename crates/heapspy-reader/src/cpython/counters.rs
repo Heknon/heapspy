@@ -493,14 +493,13 @@ fn read_allocator(src: &dyn MemorySource, at: u64) -> Option<AllocatorCounters> 
     Some(out)
 }
 
+/// `(arena slot, pool address)` pairs, live arenas, skipped arenas.
+type CarvedPools = (Vec<(usize, u64)>, u64, u64);
+
 /// `(arena slot, pool address)` of every carved pool in the arena array at
 /// `arenas` (`max` slots), the number of live arenas, and how many arenas
 /// were skipped because their fields do not check out.
-fn carved_pools(
-    src: &dyn MemorySource,
-    arenas: u64,
-    max: u64,
-) -> Option<(Vec<(usize, u64)>, u64, u64)> {
+fn carved_pools(src: &dyn MemorySource, arenas: u64, max: u64) -> Option<CarvedPools> {
     let table = src.read_vec(arenas, (max * 48) as usize).ok()?;
     let word = |b: &[u8], o: usize| u64::from_le_bytes(b[o..o + 8].try_into().unwrap());
     let half = |b: &[u8], o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap());

@@ -28,6 +28,7 @@ use crate::graph::{FastMap, FastSet};
 use crate::source::{Tracer, PAGE};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Detect {
     Softdirty,
     Uffdwp,
@@ -110,7 +111,7 @@ pub struct DetectStats {
     pub ms: f64,
 }
 
-const PAGEMAP_SCAN: libc::c_ulong = 0xC060_6610;
+const PAGEMAP_SCAN: u64 = 0xC060_6610;
 const PM_SCAN_WP_MATCHING: u64 = 1 << 0;
 const PM_SCAN_CHECK_WPASYNC: u64 = 1 << 1;
 const PAGE_IS_WRITTEN: u64 = 1 << 1;
@@ -139,7 +140,7 @@ fn written_pages(f: &File, start: u64, end: u64, out: &mut Vec<u64>) -> Result<(
         ];
         // SAFETY: `arg` is a `struct pm_scan_arg` and `vec` holds `MAX`
         // `struct page_region`s, both alive for the call.
-        let n = unsafe { libc::ioctl(f.as_raw_fd(), PAGEMAP_SCAN, arg.as_mut_ptr()) };
+        let n = unsafe { libc::ioctl(f.as_raw_fd(), PAGEMAP_SCAN as _, arg.as_mut_ptr()) };
         if n < 0 {
             bail!("PAGEMAP_SCAN: {}", std::io::Error::last_os_error());
         }

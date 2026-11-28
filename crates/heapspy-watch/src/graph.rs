@@ -119,6 +119,18 @@ pub struct Graph {
     page_hash: FastMap<u64, u64>,
     /// Filter dirty pages through `page_hash` (on by default).
     pub mask: bool,
+    /// What the watcher saw happen to objects that changed or appeared
+    /// after the full walk (for the object inspector).
+    pub history: FastMap<u32, History>,
+}
+
+#[derive(Clone, Copy, Debug, Default, serde::Serialize)]
+pub struct History {
+    /// Round the object was first seen in (0: the full walk).
+    pub born: u32,
+    /// Last round its edges changed, and how many rounds they did.
+    pub last_changed: u32,
+    pub changes: u32,
 }
 
 /// A type name a real type has: printable, not empty, not all digits.
@@ -625,7 +637,13 @@ impl Graph {
             if self.nodes[s as usize].live && self.set_edges(s, &edges, &mut st) {
                 st.changed += 1;
                 act.changed.push(s);
+                let h = self.history.entry(s).or_default();
+                h.last_changed = round;
+                h.changes += 1;
             }
+        }
+        for &(s, _) in &act.added {
+            self.history.entry(s).or_default().born = round;
         }
         self.set_roots(roots);
         st.dropped_unreachable = self.sweep();

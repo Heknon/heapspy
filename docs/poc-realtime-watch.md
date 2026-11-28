@@ -10,7 +10,36 @@ existing behaviour. The code is in `crates/heapspy-watch` (binary
 table generator, video renderer). The numbers below are raw measurements from
 one sandbox VM, not verdicts.
 
-<!-- VIDEO -->
+Two recordings are in this directory:
+
+- `poc-realtime-watch.mp4`: 60 s of a live 1 GB CPython process (13.6M
+  objects) as the watcher saw it, drawn from its real rounds
+  (`examples/realtime-watch/render.py`): the top of the dominator tree,
+  with what each round re-read (yellow), added (green) and freed (red). The
+  `LEAK` list grows; a batch job appears as `BATCH` and is dropped every
+  12 s. Played at 0.78× so 47 s of rounds fill 60 s.
+- `poc-live-view.mp4`: the interactive view (`heapspy-watch --serve`) on a
+  live 1 GB process, driven by a script: inspect `CACHE`, `SESSIONS` and
+  `LEAK`, zoom into what `LEAK` holds, open a leaked record and its `blob`
+  string (95k referrers: one interned string shared by every record), back
+  to the whole heap.
+
+### The interactive live view
+
+`heapspy-watch --pid N --detect uffdwp --serve 127.0.0.1:8377` serves a
+single page (`crates/heapspy-watch/src/ui.html`, no dependencies) from the
+watch loop itself, between rounds, so requests see the graph without locks.
+It shows the top of the dominator tree, animated round by round; click an
+object to inspect it, double-click to zoom into what it holds, breadcrumbs to
+go back. The inspector reads the object *now*: fields with their labels
+(`.attr`, `['key']`, `[3]`), referrers and under which label they hold it,
+the dominator path from a root, what it keeps alive by type, when the
+watcher first saw it and how often its edges changed. Values of str, int
+and float objects are shown only with `--show-contents`. A side panel shows
+each thread's Python stack (function, line, and the opcode byte the frame is
+at), read live: the hook for showing executed opcodes later. The API is
+listed in `crates/heapspy-watch/src/serve.rs`.
+
 
 ## Environment and what it allows
 
@@ -22,12 +51,20 @@ one sandbox VM, not verdicts.
 | reading another process | works: `process_vm_readv` and `/proc/<pid>/mem` |
 | soft-dirty bits | **not available**: `CONFIG_MEM_SOFT_DIRTY` is off in this kernel. Writing `4` to `clear_refs` is accepted, but bit 55 of `pagemap` is never set, not even on pages a process has never cleared |
 | idle-page tracking | not available (`CONFIG_IDLE_PAGE_TRACKING` off) |
-| userfaultfd write-protect | built in (`CONFIG_USERFAULTFD`, `PTE_MARKER_UFFD_WP`), but it must be registered from inside the target, so not usable from outside |
+| userfaultfd async write-protect + `PAGEMAP_SCAN` | **works**: built in (`CONFIG_USERFAULTFD`, `PTE_MARKER_UFFD_WP`, kernel ≥ 6.7). Registration has to happen inside the target (a few lines of Python, `uffd_agent.py`); reading which pages were written, and re-arming, works from another process through `/proc/<pid>/pagemap`. Checked first with a 64-page test (16 written → 16 reported, re-armed → 0, 8 written → 8) |
 | hardware counters | not available: `perf_event_open` for cycles returns `ENOENT` (no PMU in the guest); the `perf` tool is not installed. Software events (task clock, page faults) work |
 
 So the soft-dirty path is written (`--detect softdirty`) and refuses to run
-here with an explanation; its cost on real hardware is not measured. Two
-fallbacks were measured instead:
+here with an explanation. Three other detectors were measured:
+
+- **`uffdwp`**: the kernel tracks writes. A helper in the target registers
+  its anonymous memory once for userfaultfd *asynchronous* write-protect
+  (`UFFD_FEATURE_WP_ASYNC`): the kernel resolves the write fault itself and
+  marks the page written, with no round trip to user space. Each round the
+  watcher asks `PAGEMAP_SCAN` for the written pages and write-protects them
+  again in the same call. This feature was added to Linux to emulate
+  Windows' `GetWriteWatch`, which is the same model (see the platform notes
+  below). It sees every write, including CPython's reference-count writes.
 
 - **`pagehash`**: read every present heap page each round and compare a
   64-bit hash per page with the previous round's. It finds exactly the pages
@@ -59,6 +96,13 @@ fallbacks were measured instead:
    at any more are dropped, the way a dump only emits untracked objects it
    reaches. Pages that disappeared (pymalloc unmapping an empty arena) count
    as changed.
+   Before that, each page reported written is read once and hashed with
+   the words the graph does not depend on masked out: the reference count
+   of every object in it, and the GC links in front of every GC object
+   (only "tracked or not" is kept). If that hash did not change, nothing on
+   the page is re-read. CPython writes reference counts even when it only
+   reads an object, and a collection rewrites GC links, so this removes
+   most written pages (see the results).
 3. **Dominators** run on demand from the cached graph with the analyzer's
    Lengauer–Tarjan code (`heapspy_analyzer::dominators`, made public). The
    graph is copied into CSR form on the round's thread and solved on another
@@ -97,6 +141,91 @@ All additive; `heapspy dump` output is unchanged (checked below).
 - `heapspy-analyzer`: `pub mod dominators` (was private).
 
 <!-- RESULTS -->
+
+## What next: algorithmic milestones
+
+Researched after the measurements above (sources at the end of each item).
+Ranked by expected effect on this tool; "measured" means seen in this POC,
+"[inf]" means an inference not yet measured.
+
+1. **Change detection everywhere, the same way.** The detector that made
+   rounds cheap here is the kernel tracking writes for pages a helper in the
+   target registered. Every platform has a version of that, none from the
+   outside alone:
+   - Linux 6.7+: userfaultfd async write-protect + `PAGEMAP_SCAN`
+     (measured here); soft-dirty where compiled in.
+     [man PAGEMAP_SCAN](https://man7.org/linux/man-pages/man2/pagemap_scan.2const.html),
+     [pagemap docs](https://docs.kernel.org/admin-guide/mm/pagemap.html).
+   - Windows: no external dirty-page API. `GetWriteWatch` works in-process
+     on memory allocated with `MEM_WRITE_WATCH`
+     ([docs](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-getwritewatch)).
+     A helper installs `PyObject_SetArenaAllocator`
+     ([docs](https://docs.python.org/3/c-api/memory.html#customize-pymalloc-arena-allocator))
+     so pymalloc arenas are allocated with `MEM_WRITE_WATCH`, calls
+     `GetWriteWatch(WRITE_WATCH_FLAG_RESET)` each round and publishes the
+     bitmap in shared memory. Objects over 512 bytes and large item arrays
+     come from the raw allocator, so it also needs a `PyMem_SetAllocator`
+     wrapper backed by a write-watched heap; arenas made before the helper
+     loads fall back to page hashing [inf].
+   - macOS: `mach_vm_page_range_query` reports dirty relative to the pager
+     with no reset, so it cannot give deltas; an in-process `mprotect` (or
+     Mach exception) barrier on the arenas can, as GCs do [inf].
+   - Prior art: Boehm GC's "virtual dirty bit" back ends (mprotect,
+     soft-dirty, `GetWriteWatch`) in
+     [os_dep.c](https://github.com/ivmai/bdwgc/blob/master/os_dep.c).
+2. **Object-level deltas instead of page-level re-parsing.** Today a really
+   changed page re-reads every object on it (~50) in full; a dict of a
+   million entries is re-read whole when one entry changes. Keep each
+   object's parsed pointer slots and re-read only the dirty byte ranges:
+   for a dict, entries `[old dk_nentries, new dk_nentries)` plus dirty pages
+   of the entries array (a new `ma_keys` means a resize: read it all); for a
+   list, the dirty pages of `ob_item`. Work per round becomes proportional
+   to changed pointer slots, and the output is a stream of edge insertions
+   and deletions, which item 4 needs [inf, from CPython's layouts].
+3. **Dominators on a reduced graph.** A node with one predecessor is
+   dominated by it, and heaps are mostly tree-shaped, so contracting
+   in-degree-1 chains before solving could shrink 13.6M nodes several-fold;
+   use Semi-NCA (LLVM moved to it for speed). Keep retained sizes in an
+   Euler tour with a Fenwick tree so a size change costs O(log n) instead of
+   a re-aggregation. Measured cost today: 2.1–2.8 s per solve at 13.6M
+   objects. [inf; measure the in-degree-1 share first]
+   [LLVM dominator talk](https://llvm.org/devmtg/2017-10/slides/Kuderski-Dominator_Trees.pdf).
+4. **Dynamic dominators.** Update the tree from the edge deltas of item 2
+   instead of recomputing: depth-based search for insertions and a cheap
+   test that most deletions do not change dominators
+   ([Georgiadis, Italiano, Laura, Santaroni](https://arxiv.org/abs/1604.02711)),
+   with a recompute when a round's affected set is large. LLVM's DomTree
+   uses this in production, and its incremental results are identical to
+   recomputation. Their benchmarks are on graphs far smaller than 27M
+   edges, so this needs measuring here.
+5. **Consistent snapshots with millisecond pauses.** The write tracking also
+   gives live-migration-style pre-copy: walk while the target runs, re-read
+   dirty pages until the set stops shrinking (about 1% of pages here), then
+   stop the target only to read the last dirty set. Today's stopped dump of
+   this heap pauses it 25–43 s. On Windows, `PssCaptureSnapshot` with
+   `PSS_CAPTURE_VA_CLONE` gives a copy-on-write clone to walk instead
+   ([docs](https://learn.microsoft.com/en-us/windows/win32/api/processsnapshot/ne-processsnapshot-pss_capture_flags));
+   on Linux, an injected `fork()` does the same
+   ([CRIU iterative migration](https://criu.org/Iterative_migration)).
+6. **Interpreter change logs where available.** `PyRefTracer` (3.13+)
+   reports every object created and destroyed
+   ([docs](https://docs.python.org/3/c-api/profiling.html)): an exact
+   allocation log, with a per-object cost to measure. Dict watchers
+   (3.12+) fire only for dicts watched one by one; `ma_version_tag` is
+   gone in 3.14 ([PEP 699](https://peps.python.org/pep-0699/)). The young
+   GC generation lists recently tracked containers and can be read from
+   outside, as a hint only.
+7. **Sampled sizes with error bars while the exact tree catches up.** Byte
+   sampling as in [tcmalloc](https://github.com/google/tcmalloc/blob/master/docs/sampling.md)
+   gives unbiased retained-size estimates (error ~1/√k) for the large
+   holders the view ranks, so the view can show "±x%" between exact solves.
+
+What the measurements say about where the remaining time goes: on a mostly
+cold heap, the page-level detector and the mask leave rounds dominated by
+re-parsing whole objects on changed pages (item 2) and by dominator solves
+(items 3–4); on a hot heap, where most of the 1M records are touched every
+second, any page-level scheme re-reads most of the heap each round, and only
+object-level deltas (item 2) or interpreter logs (item 6) change that.
 
 ## Caveats
 

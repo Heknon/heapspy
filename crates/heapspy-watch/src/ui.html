@@ -1,0 +1,443 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>heapspy live</title>
+<style>
+:root {
+  --bg: #0e1117; --panel: #141922; --line: #232a36; --fg: #e6e9f0; --dim: #828a98;
+  --read: #ffd25a; --add: #50dc78; --free: #ff5a5a; --accent: #4c9aff;
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg);
+  font: 13px/1.4 Inter, ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif; }
+#app { display: grid; grid-template-columns: 290px 1fr 400px; grid-template-rows: 44px 1fr; height: 100vh; }
+header { grid-column: 1 / 4; display: flex; align-items: center; gap: 14px; padding: 0 16px;
+  border-bottom: 1px solid var(--line); background: var(--panel); }
+header h1 { font-size: 15px; margin: 0; font-weight: 700; }
+header .sub { color: var(--dim); }
+#crumbs { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; margin-left: 12px; }
+.chip { border: 1px solid var(--line); border-radius: 12px; padding: 2px 9px; cursor: pointer; color: var(--fg);
+  background: #1a2030; white-space: nowrap; max-width: 260px; overflow: hidden; text-overflow: ellipsis; }
+.chip:hover { border-color: var(--accent); }
+#live { margin-left: auto; display: flex; align-items: center; gap: 8px; color: var(--dim); }
+#dot { width: 8px; height: 8px; border-radius: 50%; background: var(--dim); }
+#dot.on { background: var(--add); box-shadow: 0 0 8px var(--add); }
+aside { overflow: auto; padding: 14px 16px; border-right: 1px solid var(--line); }
+#inspector { border-right: 0; border-left: 1px solid var(--line); }
+.stat { margin-bottom: 12px; }
+.stat b { display: block; font-size: 20px; font-weight: 700; }
+.stat span { color: var(--dim); font-size: 12px; }
+h2 { font-size: 11px; text-transform: uppercase; letter-spacing: .08em; color: var(--dim); margin: 18px 0 8px; font-weight: 600; }
+#canvas-wrap { position: relative; overflow: hidden; }
+canvas { display: block; width: 100%; height: 100%; cursor: grab; }
+canvas.dragging { cursor: grabbing; }
+#tip { position: absolute; pointer-events: none; background: #1b2130ee; border: 1px solid var(--line);
+  padding: 7px 9px; border-radius: 6px; font-size: 12px; display: none; max-width: 320px; }
+#legend { position: absolute; left: 12px; bottom: 10px; color: var(--dim); font-size: 12px; display: flex; gap: 14px; }
+#legend i { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 5px; vertical-align: -1px; }
+#hint { position: absolute; right: 12px; bottom: 10px; color: var(--dim); font-size: 12px; }
+table { width: 100%; border-collapse: collapse; }
+td { padding: 3px 4px; border-bottom: 1px solid #1c222d; vertical-align: top; }
+td.num { text-align: right; color: var(--dim); white-space: nowrap; font-variant-numeric: tabular-nums; }
+tr.click { cursor: pointer; }
+tr.click:hover td { background: #1a2030; }
+.lbl { color: #9ec5ff; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; word-break: break-all; }
+.ty { color: var(--dim); }
+.mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
+.kv { display: grid; grid-template-columns: 120px 1fr; gap: 3px 10px; }
+.kv div:nth-child(odd) { color: var(--dim); }
+.big { font-size: 18px; font-weight: 700; word-break: break-all; }
+.flash { animation: flash 1.2s ease-out; }
+@keyframes flash { from { background: #50dc7840; } to { background: transparent; } }
+button { background: #1a2030; color: var(--fg); border: 1px solid var(--line); border-radius: 6px; padding: 5px 10px; cursor: pointer; }
+button:hover { border-color: var(--accent); }
+.thread { margin-bottom: 10px; }
+.frame { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11.5px; color: var(--dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.frame b { color: var(--fg); font-weight: 600; }
+.empty { color: var(--dim); }
+.pathc { display: flex; flex-wrap: wrap; gap: 4px; }
+</style>
+</head>
+<body>
+<div id="app">
+  <header>
+    <h1>heapspy · live</h1><span class="sub" id="sub"></span>
+    <div id="crumbs"></div>
+    <div id="live"><div id="dot"></div><span id="livetxt">connecting…</span></div>
+  </header>
+  <aside id="stats">
+    <div class="stat"><b id="s-objects">–</b><span>objects in the graph</span></div>
+    <div class="stat"><b id="s-dirty">–</b><span>pages changed last round</span></div>
+    <div class="stat"><b id="s-reread">–</b><span>objects re-read</span></div>
+    <div class="stat"><b id="s-addfree">–</b><span>added / freed</span></div>
+    <div class="stat"><b id="s-bytes">–</b><span>read from the process</span></div>
+    <div class="stat"><b id="s-round">–</b><span>round · time it took</span></div>
+    <div class="stat"><span id="s-dom"></span></div>
+    <h2>Threads (Python stacks, live)</h2>
+    <div id="threads" class="empty">–</div>
+  </aside>
+  <div id="canvas-wrap">
+    <canvas id="c"></canvas>
+    <div id="tip"></div>
+    <div id="legend"><span><i style="background:var(--read)"></i>re-read</span><span><i style="background:var(--add)"></i>added</span><span><i style="background:var(--free)"></i>freed</span><span>size grows with retained bytes · lines = dominator tree</span></div>
+    <div id="hint">click: inspect · double-click: zoom in · drag / wheel: pan &amp; zoom</div>
+  </div>
+  <aside id="inspector"><div class="empty">Click an object to inspect it.</div></aside>
+</div>
+<script>
+"use strict";
+// ---- data source: the live server, or recorded responses (replay) -------------
+const REPLAY = window.HEAPSPY_REPLAY || null;
+let replayStart = performance.now();
+async function api(path) {
+  if (!REPLAY) {
+    const r = await fetch(path, { cache: "no-store" });
+    if (!r.ok) throw new Error((await r.json()).error || r.status);
+    return r.json();
+  }
+  const frames = REPLAY.frames;
+  const span = frames[frames.length - 1].t - frames[0].t;
+  const t = frames[0].t + ((performance.now() - replayStart) / 1000) % Math.max(span, 1);
+  let k = 0;
+  for (let i = 0; i < frames.length; i++) if (frames[i].t <= t) k = i;
+  const round = frames[k].round;
+  if (path === "/api/frame") return frames[k];
+  const pick = (m) => {
+    if (!m) return null;
+    const keys = Object.keys(m).map(Number).sort((a, b) => a - b);
+    let best = keys[0];
+    for (const r of keys) if (r <= round) best = r;
+    return m[best];
+  };
+  const v = pick(REPLAY.responses[path]);
+  if (!v) throw new Error("not recorded in this replay");
+  return v;
+}
+
+// ---- helpers ---------------------------------------------------------------
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+function human(b) {
+  if (b == null) return "–";
+  const u = ["B", "KB", "MB", "GB"]; let i = 0;
+  while (Math.abs(b) >= 1024 && i < 3) { b /= 1024; i++; }
+  return i ? b.toFixed(1) + " " + u[i] : b + " B";
+}
+function count(n) {
+  if (n == null) return "–";
+  if (n >= 1e6) return (n / 1e6).toFixed(2) + "M";
+  if (n >= 1e4) return (n / 1e3).toFixed(0) + "k";
+  if (n >= 1e3) return (n / 1e3).toFixed(1) + "k";
+  return String(n);
+}
+const TYPE_COLORS = { dict: [76,154,255], list: [54,179,126], str: [255,171,0], tuple: [160,112,224], int: [0,184,217],
+  float: [121,226,242], module: [255,116,82], type: [247,141,167], function: [255,196,0], code: [179,186,197], frame: [179,186,197], "": [200,200,210] };
+function typeColor(t) {
+  if (TYPE_COLORS[t]) return TYPE_COLORS[t];
+  let h = 0; for (const c of t) h = (h * 31 + c.charCodeAt(0)) >>> 0;
+  const hue = (h % 360) / 360, s = 0.65, l = 0.62;
+  const f = (n) => { const k = (n + hue * 12) % 12; const a = s * Math.min(l, 1 - l);
+    return Math.round(255 * (l - a * Math.max(-1, Math.min(k - 3, 9 - k, 1)))); };
+  return (TYPE_COLORS[t] = [f(0), f(8), f(4)]);
+}
+const rgba = (c, a) => `rgba(${c[0]},${c[1]},${c[2]},${a})`;
+
+// ---- state -----------------------------------------------------------------
+const canvas = $("c"), ctx = canvas.getContext("2d");
+let W = 0, H = 0, DPR = 1;
+let view = [];            // stack of {addr, label}; empty = whole heap
+let frame = null, prev = null, frameAt = 0;
+let layout = new Map(), prevLayout = new Map();
+let selected = null;
+let pan = { x: 0, y: 0, k: 1 };
+let hover = null;
+
+function resize() {
+  const r = canvas.parentElement.getBoundingClientRect();
+  DPR = window.devicePixelRatio || 1; W = r.width; H = r.height;
+  canvas.width = W * DPR; canvas.height = H * DPR;
+}
+window.addEventListener("resize", resize);
+
+// Radial tree: wedge per child by retained^0.35, ring per depth; children by id
+// so positions stay put as sizes change.
+function computeLayout(nodes) {
+  const byId = new Map(nodes.map((n) => [n.id, n]));
+  const kids = new Map();
+  let rootId = null;
+  for (const n of nodes) {
+    if (n.parent && byId.has(n.parent)) { if (!kids.has(n.parent)) kids.set(n.parent, []); kids.get(n.parent).push(n.id); }
+    else if (rootId === null) rootId = n.id;
+  }
+  for (const k of kids.values()) k.sort();
+  const total = rootId ? Math.max(byId.get(rootId).retained, 1) : 1;
+  let depthMax = 1;
+  (function d(i, k) { depthMax = Math.max(depthMax, k); for (const c of kids.get(i) || []) d(c, k + 1); })(rootId, 0);
+  const ring = Math.min(W, H) * 0.46 / Math.max(depthMax, 2);
+  const out = new Map();
+  (function place(i, a0, a1, depth) {
+    const a = (a0 + a1) / 2, r = depth * ring;
+    out.set(i, { x: r * Math.cos(a), y: r * Math.sin(a), node: byId.get(i), depth });
+    const ch = kids.get(i) || [];
+    const ws = ch.map((c) => Math.pow(Math.max(byId.get(c).retained, 1), 0.35));
+    const s = ws.reduce((x, y) => x + y, 0);
+    let st = a0;
+    ch.forEach((c, j) => { const p = (a1 - a0) * ws[j] / s; place(c, st, st + p, depth + 1); st += p; });
+  })(rootId, -Math.PI / 2, 1.5 * Math.PI, 0);
+  return { map: out, total, rootId, ring };
+}
+function radius(retained, total, isRoot) {
+  if (isRoot) return 26;
+  return Math.max(3, Math.min(60, 60 * Math.pow(retained / Math.max(total, 1), 0.4)));
+}
+
+// ---- polling ---------------------------------------------------------------
+let lastRound = -1, inflight = false;
+async function poll() {
+  if (inflight) return;
+  inflight = true;
+  try {
+    const cur = view[view.length - 1];
+    const f = cur ? await api("/api/subtree/" + cur.addr) : await api("/api/frame");
+    const top = await (cur ? api("/api/frame") : Promise.resolve(f));
+    $("dot").className = "on";
+    $("livetxt").textContent = REPLAY ? "replay of a recorded session" : "live";
+    if (f.round !== lastRound || !frame) {
+      lastRound = f.round;
+      prev = frame; prevLayout = layout; frame = f; frameAt = performance.now();
+      const L = computeLayout(f.nodes || []);
+      layout = L.map; frame._total = L.total; frame._root = L.rootId;
+      stats(top);
+    }
+  } catch (e) {
+    $("dot").className = ""; $("livetxt").textContent = "disconnected: " + e.message;
+  } finally { inflight = false; }
+}
+function stats(f) {
+  if (!f || !f.objects) return;
+  $("s-objects").textContent = count(f.objects);
+  $("s-dirty").textContent = `${(f.dirty_pages || 0).toLocaleString()} (${(100 * f.dirty_pages / Math.max(f.heap_pages, 1)).toFixed(2)}%)`;
+  $("s-reread").textContent = count(f.reparsed);
+  $("s-addfree").textContent = `+${count(f.added)} / −${count(f.freed)}`;
+  $("s-bytes").textContent = human(f.bytes_read);
+  $("s-round").textContent = `${f.round} · ${Math.round(f.round_ms)} ms`;
+  const age = f.round - f.dom_round;
+  $("s-dom").textContent = `retained sizes: dominator tree of round ${f.dom_round}` + (age ? ` (${age} rounds ago), plus bytes added/freed since` : "");
+  $("sub").textContent = f.detect ? `change detection: ${f.detect} · round every ${f.interval_s}s` : "";
+}
+async function pollThreads() {
+  try {
+    const t = await api("/api/threads");
+    const el = $("threads");
+    if (!t.threads || !t.threads.length) { el.innerHTML = '<span class="empty">no threads</span>'; return; }
+    el.innerHTML = t.threads.map((th) => `<div class="thread"><div class="ty">thread ${th.tid}</div>` +
+      th.frames.slice(0, 8).map((f, i) => `<div class="frame">${i ? "" : "▶ "}<b>${esc(f.function || "?")}</b> ${esc((f.file || "").split("/").pop())}:${f.line ?? "?"}${f.opcode != null ? ` · op ${f.opcode}` : ""}</div>`).join("") + "</div>").join("");
+  } catch (e) { /* keep the last */ }
+}
+
+// ---- drawing ---------------------------------------------------------------
+function draw() {
+  requestAnimationFrame(draw);
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  ctx.fillStyle = "#0e1117"; ctx.fillRect(0, 0, W, H);
+  if (!frame) return;
+  const u = Math.min(1, (performance.now() - frameAt) / 450), ease = u * u * (3 - 2 * u);
+  const fade = Math.exp(-(performance.now() - frameAt) / 500);
+  const cx = W / 2 + pan.x, cy = H / 2 + pan.y, k = pan.k;
+  const total = frame._total;
+  const P = (id) => {
+    const a = layout.get(id); if (!a) return null;
+    const b = prevLayout.get(id);
+    const x = b ? b.x + (a.x - b.x) * ease : a.x, y = b ? b.y + (a.y - b.y) * ease : a.y;
+    return [cx + x * k, cy + y * k];
+  };
+  ctx.lineWidth = 1;
+  for (const [id, a] of layout) {
+    const n = a.node; if (!n.parent || !layout.has(n.parent)) continue;
+    const p = P(n.parent), q = P(id);
+    ctx.strokeStyle = "rgba(90,100,118,0.7)"; ctx.beginPath(); ctx.moveTo(p[0], p[1]); ctx.lineTo(q[0], q[1]); ctx.stroke();
+  }
+  const ids = [...layout.keys()].sort((a, b) => layout.get(b).node.retained - layout.get(a).node.retained);
+  const maxRead = Math.max(1, ...ids.map((i) => layout.get(i).node.reread || 0));
+  const circles = [];
+  for (const id of ids) {
+    const n = layout.get(id).node, [x, y] = P(id);
+    const r = radius(n.retained, total, id === frame._root) * Math.sqrt(k);
+    const agg = id.includes(":");
+    if (n.reread > 0) {
+      const g = (0.35 + 0.65 * Math.log1p(n.reread) / Math.log1p(maxRead)) * fade;
+      ctx.fillStyle = rgba([255, 210, 90], 0.35 * g); ctx.beginPath(); ctx.arc(x, y, r + 6 + 10 * g, 0, 7); ctx.fill();
+    }
+    if (n.added > 0) { ctx.strokeStyle = rgba([80, 220, 120], fade); ctx.lineWidth = 3; ctx.beginPath(); ctx.arc(x, y, r + 4 + 12 * (1 - fade), 0, 7); ctx.stroke(); }
+    if (n.freed > 0) { ctx.strokeStyle = rgba([255, 90, 90], fade); ctx.lineWidth = 3; ctx.beginPath(); ctx.arc(x, y, r + 9 + 12 * (1 - fade), 0, 7); ctx.stroke(); }
+    const c = id === frame._root ? [200, 200, 210] : typeColor(n.type_name);
+    ctx.fillStyle = rgba(c, agg ? 0.6 : 0.92); ctx.beginPath(); ctx.arc(x, y, r, 0, 7); ctx.fill();
+    ctx.lineWidth = selected && selected.id === id ? 3 : 1;
+    ctx.strokeStyle = selected && selected.id === id ? "#fff" : (hover === id ? "rgba(255,255,255,.8)" : "rgba(255,255,255,.25)");
+    ctx.stroke();
+    circles.push({ id, x, y, r });
+  }
+  draw.circles = circles;
+  // labels: named first, then by size, skipping overlaps
+  const placed = [];
+  const order = ids.slice().sort((a, b) => {
+    const na = layout.get(a).node, nb = layout.get(b).node;
+    const sa = !!(na.label && !a.includes(":")), sb = !!(nb.label && !b.includes(":"));
+    return sa !== sb ? (sb ? 1 : -1) : nb.retained - na.retained;
+  });
+  ctx.textBaseline = "top";
+  for (const id of order) {
+    const n = layout.get(id).node, [x, y] = P(id);
+    const r = radius(n.retained, total, id === frame._root) * Math.sqrt(k);
+    if (id === frame._root) {
+      ctx.fillStyle = "#141820"; ctx.font = "600 11px Inter, sans-serif"; ctx.textAlign = "center";
+      ctx.fillText(view.length ? "view" : "heap", x, y - 12); ctx.fillText(human(n.retained), x, y + 1); ctx.textAlign = "left";
+      placed.push([x - 30, y - 30, x + 30, y + 30]); continue;
+    }
+    if (r < 7 && !(n.label && !id.includes(":"))) continue;
+    const name = (n.label || n.type_name).slice(0, 40);
+    const line2 = human(n.retained) + (id.includes(":") ? "" : " · " + n.type_name);
+    ctx.font = "600 13px Inter, sans-serif";
+    const w = Math.max(ctx.measureText(name).width, ctx.measureText(line2).width + 40);
+    const bx = [x + r + 5, y - 10, x + r + 5 + w, y + 22];
+    if (placed.some((b) => !(bx[2] < b[0] || bx[0] > b[2] || bx[3] < b[1] || bx[1] > b[3]))) continue;
+    placed.push(bx);
+    ctx.fillStyle = "#e6e9f0"; ctx.fillText(name, bx[0], bx[1]);
+    ctx.font = "11.5px Inter, sans-serif"; ctx.fillStyle = "#828a98"; ctx.fillText(line2, bx[0], bx[1] + 16);
+    let ax = bx[0] + ctx.measureText(line2).width + 6;
+    if (n.added) { ctx.fillStyle = rgba([80, 220, 120], Math.max(fade, 0.4)); const s = "+" + count(n.added); ctx.fillText(s, ax, bx[1] + 16); ax += ctx.measureText(s).width + 5; }
+    if (n.freed) { ctx.fillStyle = rgba([255, 90, 90], Math.max(fade, 0.4)); ctx.fillText("−" + count(n.freed), ax, bx[1] + 16); }
+  }
+}
+function hit(mx, my) {
+  const cs = draw.circles || [];
+  for (let i = cs.length - 1; i >= 0; i--) { const c = cs[i]; if ((mx - c.x) ** 2 + (my - c.y) ** 2 <= (c.r + 3) ** 2) return c.id; }
+  return null;
+}
+
+// ---- interaction -----------------------------------------------------------
+let drag = null;
+canvas.addEventListener("mousedown", (e) => { drag = { x: e.clientX, y: e.clientY, px: pan.x, py: pan.y, moved: false }; canvas.classList.add("dragging"); });
+window.addEventListener("mouseup", () => { canvas.classList.remove("dragging"); setTimeout(() => (drag = null), 0); });
+canvas.addEventListener("mousemove", (e) => {
+  const r = canvas.getBoundingClientRect(), mx = e.clientX - r.left, my = e.clientY - r.top;
+  if (drag && (Math.abs(e.clientX - drag.x) + Math.abs(e.clientY - drag.y) > 3)) {
+    drag.moved = true; pan.x = drag.px + e.clientX - drag.x; pan.y = drag.py + e.clientY - drag.y;
+  }
+  hover = hit(mx, my);
+  const tip = $("tip");
+  if (hover && layout.has(hover)) {
+    const n = layout.get(hover).node;
+    tip.style.display = "block"; tip.style.left = mx + 14 + "px"; tip.style.top = my + 10 + "px";
+    tip.innerHTML = `<b>${esc(n.label || n.type_name)}</b> <span class="ty">${esc(n.type_name)}</span><br>` +
+      `retains ${human(n.retained)} in ${count(n.count)} objects<br>` +
+      `<span class="ty">last round:</span> ${count(n.reread)} re-read · <span style="color:var(--add)">+${count(n.added)}</span> · <span style="color:var(--free)">−${count(n.freed)}</span>`;
+  } else tip.style.display = "none";
+});
+canvas.addEventListener("wheel", (e) => {
+  e.preventDefault();
+  const r = canvas.getBoundingClientRect(), mx = e.clientX - r.left - W / 2, my = e.clientY - r.top - H / 2;
+  const f = Math.exp(-e.deltaY * 0.0015), k2 = Math.max(0.3, Math.min(8, pan.k * f)), s = k2 / pan.k;
+  pan.x = mx - (mx - pan.x) * s; pan.y = my - (my - pan.y) * s; pan.k = k2;
+}, { passive: false });
+canvas.addEventListener("click", (e) => {
+  if (drag && drag.moved) return;
+  const r = canvas.getBoundingClientRect(), id = hit(e.clientX - r.left, e.clientY - r.top);
+  if (id) select(id);
+});
+canvas.addEventListener("dblclick", (e) => {
+  const r = canvas.getBoundingClientRect(), id = hit(e.clientX - r.left, e.clientY - r.top);
+  if (id && !id.includes(":") && id !== frame._root) zoomInto(id, layout.get(id).node.label || layout.get(id).node.type_name);
+});
+function zoomInto(addr, label) {
+  view.push({ addr, label }); pan = { x: 0, y: 0, k: 1 }; frame = null; prevLayout = new Map(); lastRound = -1; crumbs(); poll();
+}
+function crumbs() {
+  const el = $("crumbs");
+  el.innerHTML = `<span class="chip" data-i="-1">heap</span>` + view.map((v, i) => `<span class="ty">›</span><span class="chip" data-i="${i}">${esc(v.label)}</span>`).join("");
+  el.querySelectorAll(".chip").forEach((c) => c.onclick = () => {
+    view = view.slice(0, Number(c.dataset.i) + 1); pan = { x: 0, y: 0, k: 1 }; frame = null; prevLayout = new Map(); lastRound = -1; crumbs(); poll();
+  });
+}
+
+// ---- inspector -------------------------------------------------------------
+let inspectTimer = null, lastObj = null;
+function select(id) {
+  selected = { id };
+  clearInterval(inspectTimer);
+  if (id === "root") { $("inspector").innerHTML = '<div class="empty">The whole heap. Pick an object.</div>'; return; }
+  if (id.includes(":")) return showAggregate(id);
+  inspect(id, true);
+  inspectTimer = setInterval(() => inspect(id, false), 1500);
+}
+async function showAggregate(id) {
+  const [addr, ty] = [id.slice(0, id.indexOf(":")), id.slice(id.indexOf(":") + 1)];
+  const el = $("inspector");
+  try {
+    const c = await api(`/api/children/${addr}?type=${encodeURIComponent(ty)}`);
+    el.innerHTML = `<div class="big">${count(c.total)} × ${esc(ty)}</div><div class="ty">held by ${addr}, too small to draw one by one — largest first</div>` +
+      table(c.items.map((x) => ({ ...x, label: "" })), true);
+    wire(el);
+  } catch (e) { el.innerHTML = `<div class="empty">${esc(e.message)}</div>`; }
+}
+function table(rows, clickable) {
+  if (!rows || !rows.length) return '<div class="empty">none</div>';
+  return "<table>" + rows.map((x) => `<tr class="${clickable && x.type !== "?" ? "click" : ""}" data-addr="${x.addr}">` +
+    `<td>${x.label ? `<span class="lbl">${esc(x.label)}</span><br>` : ""}<span class="ty">${esc(x.type)}</span> <span class="mono ty">${x.addr}</span></td>` +
+    `<td class="num">${human(x.size)}${x.retained != null ? `<br>retains ${human(x.retained)}` : ""}</td></tr>`).join("") + "</table>";
+}
+function wire(el) {
+  el.querySelectorAll("tr.click, .chip[data-addr]").forEach((r) => r.onclick = () => select(r.dataset.addr));
+  const z = el.querySelector("#zoom");
+  if (z) z.onclick = () => zoomInto(z.dataset.addr, z.dataset.label);
+}
+async function inspect(addr, fresh) {
+  const el = $("inspector");
+  if (fresh) el.innerHTML = '<div class="empty">reading…</div>';
+  let o;
+  try { o = await api("/api/object/" + addr); }
+  catch (e) { el.innerHTML = `<div class="big mono">${addr}</div><div class="empty">${esc(e.message)}</div>`; clearInterval(inspectTimer); return; }
+  if (!selected || selected.id !== addr) return;
+  const changed = lastObj && lastObj.addr === o.addr && JSON.stringify(lastObj.fields) !== JSON.stringify(o.fields);
+  lastObj = o;
+  const name = (o.path && o.path.length && o.path[o.path.length - 1].label) || (o.roots && o.roots[0]) || o.type;
+  const h = o.history || {};
+  el.innerHTML =
+    `<div class="big">${esc(name)}</div><div class="ty">${esc(o.type)} · <span class="mono">${o.addr}</span></div>` +
+    `<div style="margin:10px 0"><button id="zoom" data-addr="${o.addr}" data-label="${esc(name)}">Zoom the graph into what it holds</button></div>` +
+    `<div class="kv">` +
+    `<div>own size</div><div>${human(o.size)}</div>` +
+    `<div>retains</div><div>${human(o.retained)} in ${count(o.retained_count)} objects</div>` +
+    `<div>refcount (now)</div><div>${o.refcount ?? "–"}</div>` +
+    `<div>GC-tracked</div><div>${o.tracked ? "yes" : "no"}</div>` +
+    `<div>first seen</div><div>${h.born ? "round " + h.born : "full walk"}</div>` +
+    `<div>edges changed</div><div>${h.changes ? `${h.changes} rounds, last in round ${h.last_changed} (now ${o.round})` : "never, since it was first read"}</div>` +
+    (o.value !== undefined ? `<div>value</div><div class="mono">${esc(JSON.stringify(o.value))}</div>` : "") +
+    (o.roots && o.roots.length ? `<div>root</div><div>${o.roots.map(esc).join("<br>")}</div>` : "") +
+    `</div>` +
+    `<h2>Held by (dominator path)</h2><div class="pathc">${(o.path || []).map((p) => `<span class="chip" data-addr="${p.addr}" title="${esc(p.type)} ${p.addr}">${esc(p.label || p.type)}</span>`).join('<span class="ty">›</span>')}</div>` +
+    `<h2>Fields (${count(o.fields_total)}, read now)</h2><div id="fields" class="${changed ? "flash" : ""}">${table(o.fields, true)}</div>` +
+    `<h2>Referrers (${count(o.referrers_total)})</h2>${table(o.referrers, true)}` +
+    (o.holds ? `<h2>Keeps alive (${count(o.holds.total)} direct)</h2>` +
+      `<div class="ty" style="margin-bottom:6px">${o.holds.by_type.slice(0, 6).map((t) => `${count(t.count)} ${esc(t.type)} (${human(t.retained)})`).join(" · ")}</div>` +
+      table(o.holds.items.slice(0, 20), true) : "");
+  wire(el);
+}
+
+// For scripted demos and tests: where each drawn node is, by label.
+window.heapspyNodes = () => {
+  const r = canvas.getBoundingClientRect();
+  return (draw.circles || []).map((c) => {
+    const n = (layout.get(c.id) || {}).node || {};
+    return { id: c.id, x: r.left + c.x, y: r.top + c.y, r: c.r, label: n.label, type: n.type_name };
+  });
+};
+
+resize(); crumbs(); poll(); pollThreads();
+setInterval(poll, 350); setInterval(pollThreads, 1000);
+requestAnimationFrame(draw);
+</script>
+</body>
+</html>

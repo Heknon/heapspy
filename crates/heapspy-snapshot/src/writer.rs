@@ -214,6 +214,13 @@ impl SnapshotWriter {
         self.strings.intern(s)
     }
 
+    /// The text of an interned string.
+    pub fn string(&self, id: StrId) -> Option<&str> {
+        let o = &self.strings.offsets;
+        let (a, b) = (*o.get(id.0 as usize)?, *o.get(id.0 as usize + 1)?);
+        std::str::from_utf8(self.strings.data.get(a as usize..b as usize)?).ok()
+    }
+
     /// Add a type. Each call creates a new entry; callers dedupe by type address.
     pub fn add_type(&mut self, addr: u64, module: &str, qualname: &str) -> Result<TypeId> {
         let m = self.intern(module)?;
