@@ -1,0 +1,50 @@
+{
+ "args": {
+  "heap_mb": 1024,
+  "shape": "cold",
+  "leak_per_s": 50,
+  "burst_every": 0,
+  "uffd_wp": false,
+  "no_mask": false,
+  "interval": 1.0,
+  "duration": 10.0,
+  "detect": "softdirty",
+  "dominators_every": 0,
+  "frame_min_share": null,
+  "off_seconds": 3.0,
+  "baseline": false,
+  "verify": false,
+  "frames": null,
+  "out": "/tmp/claude-0/-home-user-heapspy/eb077882-de75-5ce9-87b7-862bf086cde3/scratchpad/matrix/cold-softdirty-1.json",
+  "pin": true,
+  "python": "/usr/local/bin/python3",
+  "bin": "/home/user/heapspy/target/release"
+ },
+ "workload": {
+  "pid": 13541,
+  "records": 1000000,
+  "rss_mb": 1037.0,
+  "build_s": 5.80963134765625
+ },
+ "off_before": {
+  "seconds": 3.0004327297210693,
+  "msgs_per_s_mean": 516480.0,
+  "msgs_per_s": [
+   528384,
+   504576
+  ],
+  "minflt_per_s": 2.6662820735006805
+ },
+ "watch_stderr": "CPython 3.13.18 in python3.13\nheapspy-watch: not supported: soft-dirty tracking is not available: none of 263323 present heap pages has bit 55 set (kernel built without CONFIG_MEM_SOFT_DIRTY?)\n",
+ "watch_error": 1,
+ "watch_wall_s": 0.043788909912109375,
+ "off_after": {
+  "seconds": 3.0003604888916016,
+  "msgs_per_s_mean": 508800.0,
+  "msgs_per_s": [
+   536576,
+   481024
+  ],
+  "minflt_per_s": 2.6663462705960956
+ }
+}

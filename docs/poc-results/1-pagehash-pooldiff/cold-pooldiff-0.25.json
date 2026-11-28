@@ -1,0 +1,229 @@
+{
+ "args": {
+  "heap_mb": 1024,
+  "shape": "cold",
+  "leak_per_s": 50,
+  "burst_every": 0,
+  "interval": 0.25,
+  "duration": 20.0,
+  "detect": "pooldiff",
+  "dominators_every": 0,
+  "frame_min_share": null,
+  "off_seconds": 10,
+  "baseline": false,
+  "verify": false,
+  "frames": null,
+  "out": "/tmp/claude-0/-home-user-heapspy/eb077882-de75-5ce9-87b7-862bf086cde3/scratchpad/matrix/cold-pooldiff-0.25.json",
+  "pin": true,
+  "python": "/usr/local/bin/python3",
+  "bin": "/home/user/heapspy/target/release"
+ },
+ "workload": {
+  "pid": 11889,
+  "records": 1000000,
+  "rss_mb": 1037.0,
+  "build_s": 6.408933877944946
+ },
+ "off_before": {
+  "seconds": 10.000272274017334,
+  "msgs_per_s_mean": 553984.0,
+  "msgs_per_s": [
+   560128,
+   572928,
+   564480,
+   512000,
+   575488,
+   588544,
+   540160,
+   560128,
+   512000
+  ],
+  "minflt_per_s": 2.399934656014987
+ },
+ "watch_stderr": "CPython 3.13.18 in python3.13\nfull walk done at 1795858818.258: 13556577 objects, 26633581 edges in 34.03 s, 2479 MiB read; detector baseline 348 ms; dominators 2125 ms; graph 1305 MiB\nround   1: dirty       0/263424  pages, re-read 4021920, +3001 -4 objects, 1258.4 MiB read, 13806.6 ms\nround   2: dirty       0/263457  pages, re-read 4023462, +3326 -5 objects, 1258.5 MiB read, 13850.2 ms\n",
+ "watch": {
+  "detect": "Pooldiff",
+  "dominators_ms": [
+   2716.545859
+  ],
+  "full_walk": {
+   "baseline_ms": 348.109128,
+   "dominators_ms": 2124.616912,
+   "edges": 26633581,
+   "graph_mb": 1305.3154029846191,
+   "objects": 13556577,
+   "walk_bytes": 2599684856,
+   "walk_s": 34.027638852,
+   "watcher_maxrss_mb": 3054.9609375
+  },
+  "graph_mb": 1305.441722869873,
+  "interval_s": 0.25,
+  "per_round": {
+   "added": {
+    "max": 3326.0,
+    "mean": 3326.0,
+    "p50": 3326.0
+   },
+   "bytes_read_mb": {
+    "max": 1258.5373725891113,
+    "mean": 1258.5373725891113,
+    "p50": 1258.5373725891113
+   },
+   "detect_ms": {
+    "max": 176.741175,
+    "mean": 176.741175,
+    "p50": 176.741175
+   },
+   "dirty_pages": {
+    "max": 0.0,
+    "mean": 0.0,
+    "p50": 0.0
+   },
+   "dirty_share": {
+    "max": 0.0,
+    "mean": 0.0,
+    "p50": 0.0
+   },
+   "first_round": {
+    "added": 3001,
+    "freed": 4,
+    "reparsed": 4021920,
+    "round_ms": 13806.594752
+   },
+   "freed": {
+    "max": 5.0,
+    "mean": 5.0,
+    "p50": 5.0
+   },
+   "heap_pages": {
+    "max": 263457.0,
+    "mean": 263457.0,
+    "p50": 263457.0
+   },
+   "late_ms": {
+    "max": 13618.313145,
+    "mean": 13618.313145,
+    "p50": 13618.313145
+   },
+   "parse_patch_ms": {
+    "max": 13011.628901,
+    "mean": 13011.628901,
+    "p50": 13011.628901
+   },
+   "pools_changed": {
+    "max": 16.0,
+    "mean": 16.0,
+    "p50": 16.0
+   },
+   "read_calls": {
+    "max": 317881.0,
+    "mean": 317881.0,
+    "p50": 317881.0
+   },
+   "reads_ms": {
+    "max": 481.075809,
+    "mean": 481.075809,
+    "p50": 481.075809
+   },
+   "reparsed": {
+    "max": 4023462.0,
+    "mean": 4023462.0,
+    "p50": 4023462.0
+   },
+   "round_ms": {
+    "max": 13850.225188999999,
+    "mean": 13850.225188999999,
+    "p50": 13850.225188999999
+   },
+   "target_minflt": {
+    "max": 31.0,
+    "mean": 31.0,
+    "p50": 31.0
+   }
+  },
+  "pid": 11889,
+  "refused_reads_total": 0,
+  "rounds": 2,
+  "verify": null,
+  "watch_cpu_s": 27.600541,
+  "watch_cpu_share": 0.9847837044771925,
+  "watch_wall_s": 28.02700824,
+  "watcher_maxrss_mb": 3660.3359375
+ },
+ "on": {
+  "msgs_per_s_mean": 575291.0769230769,
+  "msgs_per_s": [
+   579328,
+   544768,
+   589568,
+   595456,
+   598016,
+   590336,
+   574976,
+   589312,
+   585728,
+   583424,
+   528128,
+   550400,
+   569344
+  ],
+  "minflt_per_s": 2.2283393704738583
+ },
+ "during_full_walk": {
+  "msgs_per_s_mean": 573732.5714285715,
+  "msgs_per_s": [
+   579328,
+   586496,
+   578560,
+   572928,
+   550144,
+   577280,
+   564224,
+   525568,
+   592384,
+   504064,
+   611328,
+   567040,
+   608768,
+   575232,
+   582144,
+   554752,
+   588544,
+   590336,
+   584192,
+   522240,
+   585984,
+   601088,
+   610816,
+   525056,
+   551936,
+   606976,
+   613120,
+   599808,
+   587520,
+   548096,
+   547328,
+   572672,
+   596992,
+   515072,
+   602624
+  ]
+ },
+ "watch_wall_s": 68.52065682411194,
+ "off_after": {
+  "seconds": 10.000507593154907,
+  "msgs_per_s_mean": 557112.8888888889,
+  "msgs_per_s": [
+   584448,
+   592128,
+   587776,
+   534528,
+   587264,
+   509440,
+   521216,
+   508928,
+   588288
+  ],
+  "minflt_per_s": 2.399878183826128
+ }
+}

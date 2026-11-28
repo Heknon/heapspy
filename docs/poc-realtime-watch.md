@@ -10,6 +10,15 @@ existing behaviour. The code is in `crates/heapspy-watch` (binary
 table generator, video renderer). The numbers below are raw measurements from
 one sandbox VM, not verdicts.
 
+**In short** (1 GiB CPython heap, 13.6M objects): today's stopped dump
+pauses the process 25–43 s. The watcher walks it once while it runs
+(~35 s), then keeps the graph current in **38–45 ms per round** on a mostly
+cold heap with kernel write tracking (7% of a core at 1 s rounds, 18% at
+0.25 s), matching a fresh walk of the stopped process to within one object.
+Without kernel help, hashing every page costs ~450 ms per round. When most
+of the heap changes every second (the hot workload), a round costs ~12 s:
+the single-threaded watcher handles ~200–300k object changes per second.
+
 Two recordings are in this directory:
 
 - `poc-realtime-watch.mp4`: 60 s of a live 1 GB CPython process (13.6M
@@ -31,13 +40,19 @@ single page (`crates/heapspy-watch/src/ui.html`, no dependencies) from the
 watch loop itself, between rounds, so requests see the graph without locks.
 It shows the top of the dominator tree, animated round by round; click an
 object to inspect it, double-click to zoom into what it holds, breadcrumbs to
-go back. The inspector reads the object *now*: fields with their labels
+go back. Search (`/`) finds names, types, addresses and roots; a "Growing"
+panel lists what has grown steadily over the last minute (the leak shows as
+"28k × dict in LEAK, +10 MB/min"); groups of small objects ("180k × dict")
+open into their largest members with their keys; keyboard navigation and a
+help overlay. Before/after screenshots of the UI iterations are in
+`docs/ui-iterations/`. The inspector reads the object *now*: fields with their labels
 (`.attr`, `['key']`, `[3]`), referrers and under which label they hold it,
 the dominator path from a root, what it keeps alive by type, when the
 watcher first saw it and how often its edges changed. Values of str, int
 and float objects are shown only with `--show-contents`. A side panel shows
-each thread's Python stack (function, line, and the opcode byte the frame is
-at), read live: the hook for showing executed opcodes later. The API is
+each thread's Python stack (function, line, and the CPython 3.13 opcode the
+frame is at, by name), read live: the hook for showing executed opcodes
+later. The API is
 listed in `crates/heapspy-watch/src/serve.rs`.
 
 
@@ -140,7 +155,202 @@ All additive; `heapspy dump` output is unchanged (checked below).
   moved into a helper.
 - `heapspy-analyzer`: `pub mod dominators` (was private).
 
-<!-- RESULTS -->
+## Results
+
+All runs: 1 GiB target (1,000,000 records, ~13.6M objects, ~26.6M edges),
+workload pinned to CPU 0 and heapspy to CPU 1, rounds of 1 s unless the
+run name says otherwise, every verified run compared with a fresh walk of
+the stopped target after one catch-up round. "cold": the hot loop touches a
+small hot set; "hot": every message touches a random record of the whole
+cache. Raw result files (without per-round logs) are in
+`docs/poc-results/`; `examples/realtime-watch/summarize.py` makes these
+tables from them.
+
+### Today's heapspy on the same process
+
+| shape | dump (stopped): total s | pause ms | dump --no-stop: total s | analyze s | objects |
+|---|---:|---:|---:|---:|---:|
+| cold | 30.55 | 25,228 | 51.15 | 7.93 | 13,559,403 |
+| hot | 48.03 | 42,834 | 29.13 | 10.49 | 13,559,418 |
+
+The stopped dump pauses this process for 25–43 s. The watcher's full walk
+(the target keeps running) takes 34–40 s and reads 2.4–5 GiB; every later
+round costs what the tables below show.
+
+### 1. Without kernel help: page hashing and the pool-header fallback
+
+| run | interval s | rounds | dirty pages / heap pages | dirty share | re-read objects | +added / −freed | MiB read | detect ms | reads ms | parse+patch ms | round ms | late ms |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| cold-baseline-pagehash-1 | 1.0 | 30 | 326 / 266,494 | 0.12% | 19,712 | +1,578 / −6 | 1,069.1 | 382 | 12.6 | 123 | 518 | 12 |
+| cold-pagehash-0.25 | 0.25 | 39 | 322 / 263,451 | 0.12% | 19,592 | +1,506 / −45 | 1,032.8 | 384 | 1.8 | 59 | 445 | 5,357 |
+| cold-pagehash-5 | 5.0 | 8 | 340 / 263,488 | 0.13% | 19,397 | +2,174 / −37 | 1,036.9 | 393 | 3.3 | 129 | 525 | 0 |
+| cold-pooldiff-0.25 | 0.25 | 2 | 16 pools changed | – | 4,023,462 | +3,326 / −5 | 1,258.5 | 177 | 481.1 | 13,012 | 13,850 | 13,618 |
+| cold-pooldiff-1 | 1.0 | 3 | 18 pools changed | – | 4,024,786 | +3,220 / −24 | 1,258.7 | 228 | 493.6 | 13,084 | 14,022 | 19,700 |
+| cold-pooldiff-5 | 5.0 | 3 | 18 pools changed | – | 4,025,020 | +3,186 / −10 | 1,258.7 | 212 | 494.7 | 13,176 | 14,111 | 14,240 |
+| hot-baseline-pagehash-1 | 1.0 | 2 | 165,816 / 266,525 | 62.21% | 8,200,560 | +192,819 / −23 | 2,460.4 | 463 | 707.3 | 18,717 | 19,887 | 19,135 |
+| hot-pagehash-0.25 | 0.25 | 2 | 165,809 / 263,480 | 62.93% | 8,205,609 | +188,228 / −24 | 2,263.4 | 455 | 636.1 | 19,006 | 20,098 | 18,516 |
+| hot-pagehash-5 | 5.0 | 2 | 165,813 / 263,488 | 62.93% | 8,213,569 | +185,551 / −27 | 2,254.0 | 442 | 655.6 | 17,689 | 18,787 | 14,029 |
+| hot-pooldiff-0.25 | 0.25 | 2 | 20 pools changed | – | 4,024,807 | +158,012 / −6 | 1,742.1 | 220 | 730.1 | 14,612 | 15,792 | 15,336 |
+| hot-pooldiff-1 | 1.0 | 2 | 18 pools changed | – | 4,024,096 | +162,579 / −13 | 1,754.4 | 183 | 746.2 | 14,364 | 15,534 | 14,464 |
+| hot-pooldiff-5 | 5.0 | 3 | 25 pools changed | – | 4,027,220 | +164,640 / −16 | 1,763.2 | 243 | 768.7 | 15,676 | 16,965 | 17,927 |
+
+| run | watcher CPU (share of one core) | watcher RSS during rounds MiB | peak RSS incl. verify MiB | graph MiB | msgs/s off (before / after) | msgs/s on | change | msgs/s during full walk | minor faults/s off | minor faults/s on |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| cold-baseline-pagehash-1 | 57% | 3,062 | 6,675 | 1,306 | 580,238 / 568,491 | 556,416 | -3.1% | 568,596 | 2.4 | 2.4 |
+| cold-pagehash-0.25 | 98% | 3,060 | 6,673 | 1,306 | 538,027 / 544,626 | 523,221 | -3.3% | 525,803 | 2.4 | 2.3 |
+| cold-pagehash-5 | 12% | 3,060 | 6,690 | 1,306 | 518,457 / 534,244 | 529,001 | +0.5% | 531,550 | 2.4 | 2.4 |
+| cold-pooldiff-0.25 | 98% | 3,055 | 3,660 | 1,305 | 553,984 / 557,113 | 575,291 | +3.6% | 573,733 | 2.4 | 2.2 |
+| cold-pooldiff-1 | 97% | 3,055 | 6,704 | 1,306 | 580,409 / 554,866 | 549,239 | -3.2% | 552,739 | 2.4 | 2.4 |
+| cold-pooldiff-5 | 89% | 3,055 | 3,669 | 1,306 | 562,148 / 549,860 | 546,679 | -1.7% | 545,052 | 2.4 | 2.4 |
+| hot-baseline-pagehash-1 | 97% | 3,096 | 6,713 | 1,310 | 249,600 / 202,012 | 240,074 | +6.3% | 235,874 | 2.6 | 2.3 |
+| hot-pagehash-0.25 | 99% | 3,076 | 6,711 | 1,310 | 244,878 / 232,732 | 239,939 | +0.5% | 246,061 | 3.5 | 2.4 |
+| hot-pagehash-5 | 88% | 3,044 | 6,706 | 1,309 | 243,399 / 243,740 | 230,357 | -5.4% | 238,275 | 2.6 | 2.4 |
+| hot-pooldiff-0.25 | 98% | 3,039 | 3,661 | 1,304 | 237,625 / 245,817 | 257,929 | +6.7% | 245,977 | 2.5 | 2.5 |
+| hot-pooldiff-1 | 96% | 3,038 | 6,718 | 1,307 | 250,681 / 249,828 | 239,433 | -4.3% | 250,825 | 2.6 | 2.4 |
+| hot-pooldiff-5 | 91% | 3,038 | 3,647 | 1,305 | 244,537 / 244,224 | 233,169 | -4.6% | 229,984 | 2.6 | 2.4 |
+
+| run | catch-up round ms | fresh walk s | objects inc / fresh | only inc | only fresh | types differing | edges differing (between common objects) | sizes differing | top-20 overlap | max top-20 retained diff |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| cold-baseline-pagehash-1 | 425 | 35.6 | 13,566,000 / 13,566,000 | 0 | 0 | 0 | 0 | 0 | 20/20 | 0.000% |
+| cold-pagehash-0.25 | 565 | 35.6 | 13,560,714 / 13,560,714 | 0 | 0 | 0 | 0 | 0 | 20/20 | 0.000% |
+| cold-pagehash-5 | 721 | 37.1 | 13,561,828 / 13,561,828 | 0 | 0 | 0 | 0 | 0 | 20/20 | 0.000% |
+| cold-pooldiff-1 | 14,632 | 34.4 | 13,561,953 / 13,561,955 | 0 | 2 | 2 | 0 | 33 | 20/20 | 0.006% |
+| hot-baseline-pagehash-1 | 20,345 | 42.2 | 13,566,547 / 13,566,547 | 0 | 0 | 0 | 0 | 0 | 20/20 | 0.000% |
+| hot-pagehash-0.25 | 19,010 | 40.3 | 13,561,840 / 13,561,840 | 0 | 0 | 0 | 0 | 0 | 20/20 | 0.000% |
+| hot-pagehash-5 | 18,743 | 39.2 | 13,561,834 / 13,561,834 | 0 | 0 | 0 | 0 | 0 | 20/20 | 0.000% |
+| hot-pooldiff-1 | 15,177 | 37.5 | 13,561,301 / 13,561,302 | 0 | 1 | 3 | 0 | 28 | 20/20 | 0.000% |
+
+`cold-softdirty-1` failed: heapspy-watch: not supported: soft-dirty tracking is not available: none of 263323 present heap pages has bit 55 set (kernel built without CONFIG_MEM_SOFT_DIRTY?)
+
+`pooldiff` (the fallback named in the task) re-reads every container each
+round: ~4M objects and ~14 s per round, whatever the interval. On the hot
+heap 62% of pages change content every second, and a round costs about as
+much as a full walk.
+
+### 2. With write tracking (uffdwp), before the optimization rounds
+
+| run | interval s | rounds | dirty pages / heap pages | dirty share | re-read objects | +added / −freed | MiB read | detect ms | reads ms | parse+patch ms | round ms | late ms |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| cold-uffdwp-0.25 | 0.25 | 80 | 589 / 270,259 | 0.22% | 21,330 | +235 / −68 | 4.0 | 17 | 1.7 | 47 | 65 | 17 |
+| cold-uffdwp-1 | 1.0 | 30 | 619 / 270,047 | 0.23% | 22,485 | +245 / −70 | 4.4 | 16 | 2.0 | 61 | 80 | 0 |
+| cold-uffdwp-5 | 5.0 | 8 | 625 / 271,740 | 0.23% | 22,714 | +435 / −20 | 4.4 | 18 | 1.8 | 52 | 72 | 0 |
+| cold-uffdwp-nomask-1 | 1.0 | 30 | 607 / 271,133 | 0.22% | 31,646 | +1,855 / −50 | 192.2 | 22 | 91.5 | 589 | 703 | 4 |
+| hot-uffdwp-1 | 1.0 | 2 | 207,921 / 271,283 | 76.64% | 8,199,588 | +197,026 / −32 | 2,066.8 | 33 | 969.7 | 18,100 | 19,104 | 21,676 |
+| hot-uffdwp-5 | 5.0 | 2 | 207,934 / 271,283 | 76.65% | 8,207,764 | +191,906 / −60 | 2,049.6 | 45 | 980.8 | 18,987 | 20,013 | 16,284 |
+| hot-uffdwp-nomask-1 | 1.0 | 2 | 207,936 / 271,283 | 76.65% | 9,740,085 | +195,431 / −23 | 1,595.4 | 60 | 802.4 | 21,032 | 21,895 | 21,512 |
+
+| run | watcher CPU (share of one core) | watcher RSS during rounds MiB | peak RSS incl. verify MiB | graph MiB | msgs/s off (before / after) | msgs/s on | change | msgs/s during full walk | minor faults/s off | minor faults/s on |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| cold-uffdwp-0.25 | 54% | 3,219 | 7,081 | 1,306 | 574,037 / 580,722 | 571,819 | -1.0% | 584,923 | 9.0 | 2,435.0 |
+| cold-uffdwp-1 | 17% | 3,219 | 7,085 | 1,306 | 558,962 / 562,204 | 545,441 | -2.7% | 542,451 | 8.2 | 630.5 |
+| cold-uffdwp-5 | 5% | 3,219 | 3,736 | 1,306 | 548,409 / 551,623 | 541,320 | -1.6% | 540,815 | 8.1 | 127.7 |
+| cold-uffdwp-nomask-1 | 75% | 3,219 | 7,090 | 1,306 | 557,739 / 530,972 | 539,840 | -0.8% | 555,915 | 9.1 | 605.5 |
+| hot-uffdwp-0.25 | 98% | 3,278 | 7,219 | 1,306 | 257,707 / 259,925 | 0 | – | 239,321 | 21.3 | 0.0 |
+| hot-uffdwp-1 | 97% | 3,284 | 7,227 | 1,310 | 244,793 / 229,860 | 235,093 | -0.9% | 236,367 | 21.0 | 10,834.7 |
+| hot-uffdwp-5 | 89% | 3,278 | 3,992 | 1,304 | 234,980 / 230,624 | 226,035 | -2.9% | 233,620 | 10.9 | 10,342.6 |
+| hot-uffdwp-nomask-1 | 97% | 3,325 | 7,211 | 1,311 | 258,361 / 241,493 | 237,958 | -4.8% | 234,406 | 26.6 | 9,445.7 |
+
+| run | catch-up round ms | fresh walk s | objects inc / fresh | only inc | only fresh | types differing | edges differing (between common objects) | sizes differing | top-20 overlap | max top-20 retained diff |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| cold-uffdwp-0.25 | 67 | 36.5 | 13,564,567 / 13,564,567 | 0 | 0 | 0 | 0 | 0 | 20/20 | 0.000% |
+| cold-uffdwp-1 | 105 | 35.6 | 13,565,279 / 13,565,279 | 0 | 0 | 0 | 0 | 0 | 20/20 | 0.000% |
+| cold-uffdwp-nomask-1 | 686 | 36.5 | 13,565,133 / 13,565,134 | 0 | 1 | 1 | 0 | 0 | 20/20 | 0.000% |
+| hot-uffdwp-0.25 | 19,992 | 38.9 | 13,564,702 / 13,564,702 | 0 | 0 | 0 | 0 | 0 | 20/20 | 0.000% |
+| hot-uffdwp-1 | 20,662 | 39.6 | 13,565,928 / 13,565,928 | 0 | 0 | 0 | 0 | 0 | 20/20 | 0.000% |
+| hot-uffdwp-nomask-1 | 21,480 | 41.4 | 13,565,932 / 13,565,932 | 0 | 0 | 0 | 0 | 0 | 20/20 | 0.000% |
+
+With write tracking, CPython writes about 0.22% of the heap's pages per
+second on the cold workload (77% on the hot one), about twice what content
+hashing sees, because reference counts change on reads. The masked filter
+(refcount and GC-link writes ignored) took a round from 703 ms to 80 ms.
+Each written page costs the target one minor fault per round: 610/s at 1 s
+rounds, 2,400/s at 0.25 s, 10,800/s on the hot heap; messages/s stayed
+within this VM's noise.
+
+### 3. After profiling and optimization (current code)
+
+| run | interval s | rounds | dirty pages / heap pages | dirty share | re-read objects | +added / −freed | MiB read | detect ms | reads ms | parse+patch ms | round ms | late ms |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| final-cold-pagehash-1 | 1.0 | 30 | 320 / 263,463 | 0.12% | 5,674 | +1,335 / −56 | 1,033.2 | 404 | 1.9 | 46 | 452 | 0 |
+| final-cold-uffdwp-0.25 | 0.25 | 80 | 600 / 270,003 | 0.22% | 3,669 | +122 / −22 | 3.0 | 2 | 1.2 | 36 | 38 | 10 |
+| final-cold-uffdwp-1 | 1.0 | 30 | 606 / 271,027 | 0.22% | 3,725 | +166 / −81 | 3.3 | 1 | 1.2 | 42 | 45 | 0 |
+| final-hot-pagehash-1 | 1.0 | 2 | 165,817 / 263,467 | 62.94% | 4,436,548 | +176,792 / −24 | 1,907.7 | 743 | 419.3 | 13,727 | 14,889 | 14,829 |
+| final-hot-uffdwp-1 | 1.0 | 2 | 207,686 / 270,003 | 76.92% | 1,965,459 | +190,519 / −77 | 2,242.0 | 12 | 894.8 | 10,781 | 11,688 | 16,539 |
+| final-leak-uffdwp-0.5 | 0.5 | 120 | 932 / 277,575 | 0.34% | 3,758 | +1,992 / −16 | 5.0 | 3 | 1.9 | 41 | 45 | 9 |
+
+| run | watcher CPU (share of one core) | watcher RSS during rounds MiB | peak RSS incl. verify MiB | graph MiB | msgs/s off (before / after) | msgs/s on | change | msgs/s during full walk | minor faults/s off | minor faults/s on |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| final-cold-pagehash-1 | 45% | 3,886 | 8,213 | 1,785 | 566,443 / 520,533 | 535,205 | -1.5% | 543,573 | 2.4 | 2.4 |
+| final-cold-uffdwp-0.25 | 18% | 3,866 | 8,208 | 1,785 | 528,412 / 528,469 | 535,026 | +1.2% | 520,818 | 10.2 | 2,478.0 |
+| final-cold-uffdwp-1 | 7% | 3,866 | 8,208 | 1,785 | 538,425 / 512,740 | 520,742 | -0.9% | 541,937 | 8.2 | 609.4 |
+| final-hot-pagehash-1 | 97% | 4,366 | 8,479 | 1,785 | 239,275 / 244,366 | 248,814 | +2.9% | 244,196 | 2.5 | 2.3 |
+| final-hot-uffdwp-1 | 96% | 3,830 | 8,318 | 1,786 | 241,550 / 230,514 | 234,915 | -0.5% | 238,571 | 17.2 | 17,665.2 |
+| final-leak-uffdwp-0.5 | 11% | 3,882 | 8,385 | 1,797 | 533,020 / 514,304 | 531,001 | +1.4% | 518,009 | 217.6 | 1,823.8 |
+
+| run | catch-up round ms | fresh walk s | objects inc / fresh | only inc | only fresh | types differing | edges differing (between common objects) | sizes differing | top-20 overlap | max top-20 retained diff |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| final-cold-pagehash-1 | 429 | 35.7 | 13,561,075 / 13,561,076 | 0 | 1 | 1 | 0 | 0 | 20/20 | 0.000% |
+| final-cold-uffdwp-0.25 | 41 | 34.9 | 13,564,561 / 13,564,562 | 0 | 1 | 1 | 0 | 0 | 20/20 | 0.000% |
+| final-cold-uffdwp-1 | 48 | 35.5 | 13,564,993 / 13,564,993 | 0 | 0 | 0 | 0 | 0 | 20/20 | 0.000% |
+| final-hot-pagehash-1 | 15,121 | 36.3 | 13,561,236 / 13,561,236 | 0 | 0 | 0 | 0 | 0 | 20/20 | 0.000% |
+| final-hot-uffdwp-1 | 11,141 | 37.0 | 13,565,057 / 13,565,114 | 0 | 57 | 4 | 2 | 0 | 20/20 | 0.000% |
+| final-leak-uffdwp-0.5 | 57 | 35.5 | 13,980,143 / 13,980,144 | 0 | 1 | 1 | 0 | 0 | 20/20 | 0.000% |
+
+Before → after, same setups:
+
+| run | round | watcher CPU | objects re-read per round |
+|---|---:|---:|---:|
+| cold, uffdwp, 1 s | 80 → 45 ms | 17% → 7% | 22.5k → 3.7k |
+| cold, uffdwp, 0.25 s | 65 → 38 ms | 54% → 18% | 21.3k → 3.7k |
+| leak 2,000/s, uffdwp, 0.5 s | 155 → 45 ms | 46% → 11% | 47.4k → 3.8k |
+| cold, pagehash, 1 s | 518 → 452 ms | 57% → 45% | 19.7k → 5.7k |
+| hot, uffdwp, 1 s | 19.1 → 11.7 s | 97% → 96% | 8.2M → 2.0M |
+
+The price is memory: the graph with its page index grew from 1.3 to 1.8 GiB
+(footprint entries now carry byte ranges and hashes), and the watcher holds
+~3.9 GiB during rounds for this 1 GiB heap (8.2 GiB peak while verifying,
+when two graphs exist).
+
+The hot heap is the limit of a single thread: rounds take ~12 s because
+each one faces ~12 s of mutations (about 240k records changed per second
+and as many new ints and floats). The watcher handles about 200–300k object
+changes per second; parallel re-parsing is the next step there.
+
+## How the optimization rounds went
+
+Profiling inside the sandbox: `perf` is not installed and
+`perf_event_paranoid` is 2, so `samply` cannot attach; changing that setting
+was not done. Instead the watcher logs time per phase of every round
+(`patch.phase_ms` in the round log), and `--features profile` adds a
+`SIGPROF` sampler (pprof) that needs no perf permissions:
+`HEAPSPY_WATCH_PROFILE=out heapspy-watch ...` writes `out.svg` (flame graph)
+and `out.txt` (top functions). What each step found and changed:
+
+| found (profile or counters) | change |
+|---|---|
+| 56% of CPU in a per-round "graph memory" statistic walking 14M nodes | compute it every 256 rounds |
+| 15% in mutex atomics: two locks per field read | page cache and read log thread-local |
+| 6% walking every page of every mapping to find new memory | interval arithmetic |
+| one serial hash chain per page; masking every page in the scan | 4-lane hash; mask only pages whose raw hash changed |
+| ~60 objects re-read per really-changed page | per-object byte ranges (from each parse's read log) and their last hash in the page index: only objects whose bytes changed are re-read (`--slice-filter`) |
+| 40% of a hot round in random node accesses from the page index | entries carry offset, ranges, GC flag and hash, so filtering touches no node |
+| hash lookups for every edge of every re-read object | positional edge diff and a per-object edge signature |
+| `int`/`float` were most re-reads (counters replaced in place) | header check instead of a parse; new ints/floats created without the walker |
+| one system call per changed page | batched `process_vm_readv`, 1,024 pages per call |
+| a growing list re-parsed whole every round | big lists diffed slot by slot against the last item array |
+
+The churn verification (300 MB, 2,000 leaked objects/s, a 50k-record batch
+built and dropped every 6 s, compared with a fresh walk) caught six bugs
+these changes introduced or exposed, each fixed and re-verified: a dict's
+key-table header read in short reads was left out of its footprint; masks
+of freed objects hid changes in objects that reused their blocks; objects
+partial on every read were never updated; a torn list length grew the
+watcher to 13 GiB; an edge-signature skip kept an edge to a dead object
+whose address had been reused; the page-hash path judged pages on bytes
+from an earlier scan. With write tracking the per-object filter verifies
+exactly (3 of 3 runs); with page hashing it missed objects in 1 run of 3,
+so `--slice-filter auto` turns it on only with kernel write tracking.
+
 
 ## What next: algorithmic milestones
 
@@ -173,7 +383,12 @@ Ranked by expected effect on this tool; "measured" means seen in this POC,
    - Prior art: Boehm GC's "virtual dirty bit" back ends (mprotect,
      soft-dirty, `GetWriteWatch`) in
      [os_dep.c](https://github.com/ivmai/bdwgc/blob/master/os_dep.c).
-2. **Object-level deltas instead of page-level re-parsing.** Today a really
+2. **Object-level deltas instead of page-level re-parsing.** *Partly done
+   in the optimization rounds:* each object's footprint holds the byte
+   ranges its parse read and their hash, so only objects whose bytes changed
+   are re-read, and big lists are diffed slot by slot. Still to do: dicts
+   re-read in full when one entry changes, and the per-object filter with
+   page hashing. Today a really
    changed page re-reads every object on it (~50) in full; a dict of a
    million entries is re-read whole when one entry changes. Keep each
    object's parsed pointer slots and re-read only the dirty byte ranges:
@@ -226,6 +441,12 @@ re-parsing whole objects on changed pages (item 2) and by dominator solves
 (items 3–4); on a hot heap, where most of the 1M records are touched every
 second, any page-level scheme re-reads most of the heap each round, and only
 object-level deltas (item 2) or interpreter logs (item 6) change that.
+
+8. **Parallel re-parsing.** On the hot heap the watcher is CPU-bound in
+   one thread (parse ~35%, filtering ~15%, edges ~15%). Parsing candidates
+   is independent per object: worker threads, each with its own walker
+   session (type ids mapped through type addresses), feeding one thread that
+   patches the graph [inf].
 
 ## Caveats
 

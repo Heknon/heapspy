@@ -1,0 +1,384 @@
+{
+ "args": {
+  "heap_mb": 1024,
+  "shape": "hot",
+  "leak_per_s": 50,
+  "burst_every": 0,
+  "uffd_wp": false,
+  "no_mask": false,
+  "interval": 5.0,
+  "duration": 40.0,
+  "detect": "pagehash",
+  "dominators_every": 0,
+  "frame_min_share": null,
+  "off_seconds": 10,
+  "baseline": false,
+  "verify": true,
+  "frames": null,
+  "out": "/tmp/claude-0/-home-user-heapspy/eb077882-de75-5ce9-87b7-862bf086cde3/scratchpad/matrix/hot-pagehash-5.json",
+  "pin": true,
+  "python": "/usr/local/bin/python3",
+  "bin": "/home/user/heapspy/target/release"
+ },
+ "workload": {
+  "pid": 12761,
+  "records": 1000000,
+  "rss_mb": 1037.0,
+  "build_s": 5.607774019241333
+ },
+ "off_before": {
+  "seconds": 10.000350952148438,
+  "msgs_per_s_mean": 243399.11111111112,
+  "msgs_per_s": [
+   234240,
+   253440,
+   260864,
+   264960,
+   249088,
+   217600,
+   219648,
+   245504,
+   245248
+  ],
+  "minflt_per_s": 2.799901736847004
+ },
+ "watch_stderr": "CPython 3.13.18 in python3.13\nfull walk done at 1795859535.480: 13364550 objects, 26633635 edges in 36.02 s, 5042 MiB read; detector baseline 348 ms; dominators 2734 ms; graph 1305 MiB\nround   1: dirty  165874/263443  pages, re-read 8257281, +150039 -118 objects, 2146.1 MiB read, 18958.4 ms\nround   2: dirty  165813/263488  pages, re-read 8213569, +185551 -27 objects, 2254.0 MiB read, 18786.6 ms\n",
+ "watch": {
+  "detect": "Pagehash",
+  "dominators_ms": [
+   3276.636043
+  ],
+  "full_walk": {
+   "baseline_ms": 348.439907,
+   "dominators_ms": 2733.584729,
+   "edges": 26633635,
+   "graph_mb": 1305.3056602478027,
+   "objects": 13364550,
+   "walk_bytes": 5287128469,
+   "walk_s": 36.02449664,
+   "watcher_maxrss_mb": 3044.22265625
+  },
+  "graph_mb": 1309.274715423584,
+  "interval_s": 5.0,
+  "per_round": {
+   "added": {
+    "max": 185551.0,
+    "mean": 185551.0,
+    "p50": 185551.0
+   },
+   "bytes_read_mb": {
+    "max": 2254.0452308654785,
+    "mean": 2254.0452308654785,
+    "p50": 2254.0452308654785
+   },
+   "detect_ms": {
+    "max": 441.790329,
+    "mean": 441.790329,
+    "p50": 441.790329
+   },
+   "dirty_pages": {
+    "max": 165813.0,
+    "mean": 165813.0,
+    "p50": 165813.0
+   },
+   "dirty_share": {
+    "max": 0.6293000060723828,
+    "mean": 0.6293000060723828,
+    "p50": 0.6293000060723828
+   },
+   "first_round": {
+    "added": 150039,
+    "freed": 118,
+    "reparsed": 8257281,
+    "round_ms": 18958.423315
+   },
+   "freed": {
+    "max": 27.0,
+    "mean": 27.0,
+    "p50": 27.0
+   },
+   "heap_pages": {
+    "max": 263488.0,
+    "mean": 263488.0,
+    "p50": 263488.0
+   },
+   "late_ms": {
+    "max": 14029.221198,
+    "mean": 14029.221198,
+    "p50": 14029.221198
+   },
+   "parse_patch_ms": {
+    "max": 17689.263402000004,
+    "mean": 17689.263402000004,
+    "p50": 17689.263402000004
+   },
+   "pools_changed": {
+    "max": 0.0,
+    "mean": 0.0,
+    "p50": 0.0
+   },
+   "read_calls": {
+    "max": 312774.0,
+    "mean": 312774.0,
+    "p50": 312774.0
+   },
+   "reads_ms": {
+    "max": 655.55998,
+    "mean": 655.55998,
+    "p50": 655.55998
+   },
+   "reparsed": {
+    "max": 8213569.0,
+    "mean": 8213569.0,
+    "p50": 8213569.0
+   },
+   "round_ms": {
+    "max": 18786.614255,
+    "mean": 18786.614255,
+    "p50": 18786.614255
+   },
+   "target_minflt": {
+    "max": 46.0,
+    "mean": 46.0,
+    "p50": 46.0
+   }
+  },
+  "pid": 12761,
+  "refused_reads_total": 0,
+  "rounds": 2,
+  "verify": {
+   "catchup_round_ms": 18742.7271,
+   "common_objects_size_differs": 0,
+   "edges_only_fresh_between_common": 0,
+   "edges_only_incremental_between_common": 0,
+   "fresh_edges": 26655249,
+   "fresh_objects": 13561834,
+   "fresh_walk_s": 39.178605334,
+   "incremental_edges": 26655249,
+   "incremental_objects": 13561834,
+   "incremental_objects_before_sweep": 13561834,
+   "only_fresh": 0,
+   "only_fresh_by_type": {},
+   "only_fresh_referrers": [],
+   "only_incremental": 0,
+   "only_incremental_by_type": {},
+   "only_incremental_sample": [],
+   "swept_unreachable": 0,
+   "top20_max_relative_retained_diff": 0.0,
+   "top20_overlap": 20,
+   "top_fresh": [
+    {
+     "addr": 139807859486592,
+     "count": 13526193,
+     "retained": 1004653949,
+     "type_name": "dict"
+    },
+    {
+     "addr": 139807858885248,
+     "count": 5999866,
+     "retained": 579297736,
+     "type_name": "dict"
+    },
+    {
+     "addr": 139807863872704,
+     "count": 1999999,
+     "retained": 104448632,
+     "type_name": "list"
+    },
+    {
+     "addr": 139807858900032,
+     "count": 22035,
+     "retained": 1293732,
+     "type_name": "dict"
+    },
+    {
+     "addr": 139807859329152,
+     "count": 4999,
+     "retained": 945832,
+     "type_name": "list"
+    },
+    {
+     "addr": 139806782153664,
+     "count": 4097,
+     "retained": 356983,
+     "type_name": "list"
+    },
+    {
+     "addr": 139807858874448,
+     "count": 1939,
+     "retained": 149286,
+     "type_name": "module"
+    },
+    {
+     "addr": 139807858900480,
+     "count": 1938,
+     "retained": 149214,
+     "type_name": "dict"
+    },
+    {
+     "addr": 139807859889024,
+     "count": 1046,
+     "retained": 135722,
+     "type_name": "dict"
+    },
+    {
+     "addr": 139807858881808,
+     "count": 875,
+     "retained": 126562,
+     "type_name": "module"
+    }
+   ],
+   "top_incremental": [
+    {
+     "addr": 139807859486592,
+     "count": 13526193,
+     "retained": 1004653949,
+     "type_name": "dict"
+    },
+    {
+     "addr": 139807858885248,
+     "count": 5999866,
+     "retained": 579297736,
+     "type_name": "dict"
+    },
+    {
+     "addr": 139807863872704,
+     "count": 1999999,
+     "retained": 104448632,
+     "type_name": "list"
+    },
+    {
+     "addr": 139807858900032,
+     "count": 22035,
+     "retained": 1293732,
+     "type_name": "dict"
+    },
+    {
+     "addr": 139807859329152,
+     "count": 4999,
+     "retained": 945832,
+     "type_name": "list"
+    },
+    {
+     "addr": 139806782153664,
+     "count": 4097,
+     "retained": 356983,
+     "type_name": "list"
+    },
+    {
+     "addr": 139807858874448,
+     "count": 1939,
+     "retained": 149286,
+     "type_name": "module"
+    },
+    {
+     "addr": 139807858900480,
+     "count": 1938,
+     "retained": 149214,
+     "type_name": "dict"
+    },
+    {
+     "addr": 139807859889024,
+     "count": 1046,
+     "retained": 135722,
+     "type_name": "dict"
+    },
+    {
+     "addr": 139807858881808,
+     "count": 875,
+     "retained": 126562,
+     "type_name": "module"
+    }
+   ],
+   "type_count_diffs": {}
+  },
+  "watch_cpu_s": 37.543533,
+  "watch_cpu_share": 0.8753751854169812,
+  "watch_wall_s": 42.888504981,
+  "watcher_maxrss_mb": 6705.9453125
+ },
+ "on": {
+  "msgs_per_s_mean": 230357.33333333334,
+  "msgs_per_s": [
+   230144,
+   217856,
+   238592,
+   224512,
+   240896,
+   225792,
+   249856,
+   230656,
+   217088,
+   216064,
+   247808,
+   218112,
+   229376,
+   235264,
+   203008,
+   244224,
+   239104,
+   238080
+  ],
+  "minflt_per_s": 2.4393852330966057
+ },
+ "during_full_walk": {
+  "msgs_per_s_mean": 238275.36842105264,
+  "msgs_per_s": [
+   246784,
+   242688,
+   253696,
+   252416,
+   249856,
+   242176,
+   247552,
+   254976,
+   248576,
+   244736,
+   239104,
+   225024,
+   251392,
+   244992,
+   202752,
+   240384,
+   254208,
+   245248,
+   246272,
+   245248,
+   245248,
+   248320,
+   231168,
+   231168,
+   196864,
+   246016,
+   241920,
+   195840,
+   213760,
+   249344,
+   217088,
+   211712,
+   245760,
+   247552,
+   237824,
+   229376,
+   244480,
+   242944
+  ]
+ },
+ "watch_wall_s": 164.71761655807495,
+ "off_after": {
+  "seconds": 10.000447273254395,
+  "msgs_per_s_mean": 243740.44444444444,
+  "msgs_per_s": [
+   232448,
+   247040,
+   247552,
+   219136,
+   242688,
+   253184,
+   246272,
+   260096,
+   245248
+  ],
+  "minflt_per_s": 2.3998926592200114
+ }
+}

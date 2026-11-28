@@ -1,0 +1,401 @@
+{
+ "args": {
+  "heap_mb": 1024,
+  "shape": "hot",
+  "leak_per_s": 50,
+  "burst_every": 0,
+  "uffd_wp": true,
+  "no_mask": false,
+  "interval": 1.0,
+  "duration": 30.0,
+  "detect": "uffdwp",
+  "dominators_every": 0,
+  "frame_min_share": null,
+  "off_seconds": 10,
+  "baseline": false,
+  "verify": true,
+  "frames": null,
+  "out": "/tmp/claude-0/-home-user-heapspy/eb077882-de75-5ce9-87b7-862bf086cde3/scratchpad/matrix2/hot-uffdwp-1.json",
+  "pin": true,
+  "python": "/usr/local/bin/python3",
+  "bin": "/home/user/heapspy/target/release"
+ },
+ "workload": {
+  "pid": 30435,
+  "records": 1000000,
+  "rss_mb": 1038.0,
+  "build_s": 6.008561372756958
+ },
+ "off_before": {
+  "seconds": 10.000257015228271,
+  "msgs_per_s_mean": 244792.88888888888,
+  "msgs_per_s": [
+   247296,
+   245760,
+   229120,
+   248576,
+   248576,
+   247552,
+   248832,
+   250624,
+   236800
+  ],
+  "minflt_per_s": 19.89948855284071
+ },
+ "watch_stderr": "CPython 3.13.18 in python3.13\nfull walk done at 1795861679.997: 13372870 objects, 26645372 edges in 37.24 s, 5051 MiB read; detector baseline 26 ms; dominators 3062 ms; graph 1305 MiB\nround   1: dirty  207724/271027  pages, re-read 9810748, +143738 -47 objects, 2244.5 MiB read, 22612.7 ms\nround   2: dirty  207921/271283  pages, re-read 8199588, +197026 -32 objects, 2066.8 MiB read, 19103.5 ms\n",
+ "watch": {
+  "detect": "uffdwp",
+  "dominators_end": {
+   "objects": 13565928,
+   "prepare_ms": 1349.3021039999999,
+   "total_ms": 4744.625159
+  },
+  "dominators_ms": [
+   4744.625159
+  ],
+  "full_walk": {
+   "baseline_ms": 26.252851,
+   "dominators_ms": 3061.8537109999997,
+   "edges": 26645372,
+   "graph_mb": 1305.384033203125,
+   "objects": 13372870,
+   "walk_bytes": 5296520297,
+   "walk_s": 37.244645859,
+   "watcher_maxrss_mb": 3195.71875
+  },
+  "graph_mb": 1309.668571472168,
+  "interval_s": 1.0,
+  "mask": true,
+  "per_round": {
+   "added": {
+    "max": 197026.0,
+    "mean": 197026.0,
+    "p50": 197026.0
+   },
+   "bytes_read_mb": {
+    "max": 2066.819309234619,
+    "mean": 2066.819309234619,
+    "p50": 2066.819309234619
+   },
+   "candidates": {
+    "max": 8199620.0,
+    "mean": 8199620.0,
+    "p50": 8199620.0
+   },
+   "detect_ms": {
+    "max": 33.438814,
+    "mean": 33.438814,
+    "p50": 33.438814
+   },
+   "dirty_pages": {
+    "max": 207921.0,
+    "mean": 207921.0,
+    "p50": 207921.0
+   },
+   "dirty_share": {
+    "max": 0.7664357884570725,
+    "mean": 0.7664357884570725,
+    "p50": 0.7664357884570725
+   },
+   "first_round": {
+    "added": 143738,
+    "freed": 47,
+    "reparsed": 9810748,
+    "round_ms": 22612.743622
+   },
+   "freed": {
+    "max": 32.0,
+    "mean": 32.0,
+    "p50": 32.0
+   },
+   "heap_pages": {
+    "max": 271283.0,
+    "mean": 271283.0,
+    "p50": 271283.0
+   },
+   "late_ms": {
+    "max": 21675.926857,
+    "mean": 21675.926857,
+    "p50": 21675.926857
+   },
+   "parse_patch_ms": {
+    "max": 18100.378247,
+    "mean": 18100.378247,
+    "p50": 18100.378247
+   },
+   "pools_changed": {
+    "max": 0.0,
+    "mean": 0.0,
+    "p50": 0.0
+   },
+   "read_calls": {
+    "max": 529412.0,
+    "mean": 529412.0,
+    "p50": 529412.0
+   },
+   "reads_ms": {
+    "max": 969.728292,
+    "mean": 969.728292,
+    "p50": 969.728292
+   },
+   "refcount_only_pages": {
+    "max": 41819.0,
+    "mean": 41819.0,
+    "p50": 41819.0
+   },
+   "reparsed": {
+    "max": 8199588.0,
+    "mean": 8199588.0,
+    "p50": 8199588.0
+   },
+   "round_ms": {
+    "max": 19103.545935,
+    "mean": 19103.545935,
+    "p50": 19103.545935
+   },
+   "target_minflt": {
+    "max": 207665.0,
+    "mean": 207665.0,
+    "p50": 207665.0
+   }
+  },
+  "pid": 30435,
+  "refused_reads_total": 0,
+  "rounds": 2,
+  "verify": {
+   "catchup_round_ms": 20661.662037,
+   "common_objects_size_differs": 0,
+   "edges_only_fresh_between_common": 0,
+   "edges_only_incremental_between_common": 0,
+   "fresh_edges": 26667699,
+   "fresh_objects": 13565928,
+   "fresh_walk_s": 39.588833408,
+   "incremental_edges": 26667699,
+   "incremental_objects": 13565928,
+   "incremental_objects_before_sweep": 13565928,
+   "only_fresh": 0,
+   "only_fresh_by_type": {},
+   "only_fresh_referrers": [],
+   "only_incremental": 0,
+   "only_incremental_by_type": {},
+   "only_incremental_sample": [],
+   "swept_unreachable": 0,
+   "top20_max_relative_retained_diff": 0.0,
+   "top20_overlap": 20,
+   "top_fresh": [
+    {
+     "addr": 140586222038912,
+     "count": 13526705,
+     "retained": 1004694393,
+     "type_name": "dict"
+    },
+    {
+     "addr": 140586221421056,
+     "count": 5999866,
+     "retained": 579297733,
+     "type_name": "dict"
+    },
+    {
+     "addr": 140586226425280,
+     "count": 1999999,
+     "retained": 104448632,
+     "type_name": "list"
+    },
+    {
+     "addr": 140586221435840,
+     "count": 22470,
+     "retained": 1317728,
+     "type_name": "dict"
+    },
+    {
+     "addr": 140586221881664,
+     "count": 5092,
+     "retained": 962784,
+     "type_name": "list"
+    },
+    {
+     "addr": 140585140609472,
+     "count": 4096,
+     "retained": 356903,
+     "type_name": "list"
+    },
+    {
+     "addr": 140586221410464,
+     "count": 1936,
+     "retained": 149151,
+     "type_name": "module"
+    },
+    {
+     "addr": 140586221436288,
+     "count": 1935,
+     "retained": 149079,
+     "type_name": "dict"
+    },
+    {
+     "addr": 140586222441344,
+     "count": 1046,
+     "retained": 135722,
+     "type_name": "dict"
+    },
+    {
+     "addr": 140586221417824,
+     "count": 856,
+     "retained": 124413,
+     "type_name": "module"
+    }
+   ],
+   "top_incremental": [
+    {
+     "addr": 140586222038912,
+     "count": 13526705,
+     "retained": 1004694393,
+     "type_name": "dict"
+    },
+    {
+     "addr": 140586221421056,
+     "count": 5999866,
+     "retained": 579297733,
+     "type_name": "dict"
+    },
+    {
+     "addr": 140586226425280,
+     "count": 1999999,
+     "retained": 104448632,
+     "type_name": "list"
+    },
+    {
+     "addr": 140586221435840,
+     "count": 22470,
+     "retained": 1317728,
+     "type_name": "dict"
+    },
+    {
+     "addr": 140586221881664,
+     "count": 5092,
+     "retained": 962784,
+     "type_name": "list"
+    },
+    {
+     "addr": 140585140609472,
+     "count": 4096,
+     "retained": 356903,
+     "type_name": "list"
+    },
+    {
+     "addr": 140586221410464,
+     "count": 1936,
+     "retained": 149151,
+     "type_name": "module"
+    },
+    {
+     "addr": 140586221436288,
+     "count": 1935,
+     "retained": 149079,
+     "type_name": "dict"
+    },
+    {
+     "addr": 140586222441344,
+     "count": 1046,
+     "retained": 135722,
+     "type_name": "dict"
+    },
+    {
+     "addr": 140586221417824,
+     "count": 856,
+     "retained": 124413,
+     "type_name": "module"
+    }
+   ],
+   "type_count_diffs": {}
+  },
+  "watch_cpu_s": 41.637321,
+  "watch_cpu_share": 0.9717974223059266,
+  "watch_wall_s": 42.845679608,
+  "watcher_maxrss_mb": 7227.328125
+ },
+ "on": {
+  "msgs_per_s_mean": 235093.33333333334,
+  "msgs_per_s": [
+   217344,
+   217344,
+   222464,
+   231424,
+   234752,
+   229376,
+   243712,
+   236544,
+   240128,
+   239360,
+   227584,
+   240384,
+   243456,
+   244480,
+   243712,
+   242432,
+   251904,
+   225280
+  ],
+  "minflt_per_s": 10834.749652402637
+ },
+ "during_full_walk": {
+  "msgs_per_s_mean": 236366.76923076922,
+  "msgs_per_s": [
+   244224,
+   248064,
+   247296,
+   226304,
+   247552,
+   212736,
+   234496,
+   236800,
+   241408,
+   231168,
+   235520,
+   239616,
+   227328,
+   243200,
+   232704,
+   231168,
+   241152,
+   237056,
+   224768,
+   243456,
+   231680,
+   224000,
+   236032,
+   238080,
+   230144,
+   227328,
+   242944,
+   229376,
+   237568,
+   253952,
+   234496,
+   212480,
+   245248,
+   247040,
+   245248,
+   244736,
+   244480,
+   222208,
+   245248
+  ]
+ },
+ "watch_wall_s": 173.0325448513031,
+ "off_after": {
+  "seconds": 10.000667333602905,
+  "msgs_per_s_mean": 229859.55555555556,
+  "msgs_per_s": [
+   136704,
+   231936,
+   231680,
+   250880,
+   233472,
+   247040,
+   238848,
+   248832,
+   249344
+  ],
+  "minflt_per_s": 22.198518618259133
+ }
+}

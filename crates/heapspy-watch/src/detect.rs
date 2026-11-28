@@ -103,6 +103,9 @@ pub struct DetectStats {
     pub heap_pages: u64,
     /// Pages found changed (soft-dirty or content).
     pub dirty_pages: u64,
+    /// Pagehash: pages whose bytes changed only in reference counts or GC
+    /// links (masked), not reported.
+    pub refcount_only_pages: u64,
     pub pools: u64,
     pub pools_changed: u64,
     /// Pages in mappings the target has not registered (uffdwp), taken as
@@ -394,29 +397,33 @@ impl Detector {
                                 // Not put in the read cache: the parse that
                                 // follows should see the page as it is then,
                                 // not as it was during the scan.
+                                // Raw hash first: almost every page is
+                                // unchanged and costs nothing more. Only a
+                                // page whose bytes changed is masked, to tell
+                                // a refcount-only write from a real change.
+                                let raw = page_hash(pg);
+                                let raw_changed = e.fresh || e.raw != raw;
+                                e.raw = raw;
                                 match mask {
-                                    Some(m) => {
+                                    Some(m) if raw_changed => {
                                         for (w, c) in words.iter_mut().zip(pg.chunks_exact(8)) {
                                             *w = u64::from_le_bytes(c.try_into().unwrap());
                                         }
-                                        // Until a page has a masked hash, its
-                                        // raw hash from before the walk decides.
-                                        let changed = e.masked.is_none()
-                                            && (e.fresh || e.raw != page_hash(pg));
                                         m(page, &mut words);
                                         let h = crate::graph::hash_words(&words);
-                                        let old = e.masked.replace(h);
-                                        if changed || old.is_some_and(|o| o != h) {
-                                            dirty_pages.push(page);
-                                            given.insert(page, words.clone());
+                                        match e.masked.replace(h) {
+                                            Some(o) if o == h => st.refcount_only_pages += 1,
+                                            _ => {
+                                                dirty_pages.push(page);
+                                                given.insert(page, words.clone());
+                                            }
                                         }
                                     }
+                                    Some(_) => {}
                                     None => {
-                                        let h = page_hash(pg);
-                                        if e.fresh || e.raw != h {
+                                        if raw_changed {
                                             dirty_pages.push(page);
                                         }
-                                        e.raw = h;
                                     }
                                 }
                                 e.fresh = false;

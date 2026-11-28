@@ -1,0 +1,421 @@
+{
+ "args": {
+  "heap_mb": 1024,
+  "shape": "cold",
+  "leak_per_s": 50,
+  "burst_every": 0,
+  "interval": 1.0,
+  "duration": 30.0,
+  "detect": "pooldiff",
+  "dominators_every": 0,
+  "frame_min_share": null,
+  "off_seconds": 10,
+  "baseline": false,
+  "verify": true,
+  "frames": null,
+  "out": "/tmp/claude-0/-home-user-heapspy/eb077882-de75-5ce9-87b7-862bf086cde3/scratchpad/matrix/cold-pooldiff-1.json",
+  "pin": true,
+  "python": "/usr/local/bin/python3",
+  "bin": "/home/user/heapspy/target/release"
+ },
+ "workload": {
+  "pid": 11658,
+  "records": 1000000,
+  "rss_mb": 1037.0,
+  "build_s": 6.410770654678345
+ },
+ "off_before": {
+  "seconds": 10.00050401687622,
+  "msgs_per_s_mean": 580408.8888888889,
+  "msgs_per_s": [
+   576768,
+   580352,
+   559104,
+   582400,
+   548608,
+   594688,
+   586752,
+   598016,
+   596992
+  ],
+  "minflt_per_s": 2.399879042046192
+ },
+ "watch_stderr": "CPython 3.13.18 in python3.13\nfull walk done at 1795858630.695: 13556705 objects, 26633923 edges in 35.89 s, 2479 MiB read; detector baseline 463 ms; dominators 2164 ms; graph 1305 MiB\nround   1: dirty       0/263429  pages, re-read 4022881, +3031 -13 objects, 1258.4 MiB read, 14069.0 ms\nround   2: dirty       0/263462  pages, re-read 4024065, +3230 -23 objects, 1258.6 MiB read, 14039.7 ms\nround   3: dirty       0/263497  pages, re-read 4025508, +3211 -25 objects, 1258.7 MiB read, 14004.4 ms\n",
+ "watch": {
+  "detect": "Pooldiff",
+  "dominators_ms": [
+   3145.0840329999996
+  ],
+  "full_walk": {
+   "baseline_ms": 463.46228,
+   "dominators_ms": 2163.829536,
+   "edges": 26633923,
+   "graph_mb": 1305.3390159606934,
+   "objects": 13556705,
+   "walk_bytes": 2599686333,
+   "walk_s": 35.888283094,
+   "watcher_maxrss_mb": 3055.125
+  },
+  "graph_mb": 1305.5384483337402,
+  "interval_s": 1.0,
+  "per_round": {
+   "added": {
+    "max": 3230.0,
+    "mean": 3220.5,
+    "p50": 3230.0
+   },
+   "bytes_read_mb": {
+    "max": 1258.7391548156738,
+    "mean": 1258.660312652588,
+    "p50": 1258.7391548156738
+   },
+   "detect_ms": {
+    "max": 276.17872700000004,
+    "mean": 228.46886750000002,
+    "p50": 276.17872700000004
+   },
+   "dirty_pages": {
+    "max": 0.0,
+    "mean": 0.0,
+    "p50": 0.0
+   },
+   "dirty_share": {
+    "max": 0.0,
+    "mean": 0.0,
+    "p50": 0.0
+   },
+   "first_round": {
+    "added": 3031,
+    "freed": 13,
+    "reparsed": 4022881,
+    "round_ms": 14068.976105000002
+   },
+   "freed": {
+    "max": 25.0,
+    "mean": 24.0,
+    "p50": 25.0
+   },
+   "heap_pages": {
+    "max": 263497.0,
+    "mean": 263479.5,
+    "p50": 263497.0
+   },
+   "late_ms": {
+    "max": 26250.328376999998,
+    "mean": 19700.096864,
+    "p50": 26250.328376999998
+   },
+   "parse_patch_ms": {
+    "max": 13122.357334,
+    "mean": 13084.0689425,
+    "p50": 13122.357334
+   },
+   "pools_changed": {
+    "max": 19.0,
+    "mean": 18.0,
+    "p50": 19.0
+   },
+   "read_calls": {
+    "max": 317929.0,
+    "mean": 317909.5,
+    "p50": 317929.0
+   },
+   "reads_ms": {
+    "max": 494.81722,
+    "mean": 493.566478,
+    "p50": 494.81722
+   },
+   "reparsed": {
+    "max": 4025508.0,
+    "mean": 4024786.5,
+    "p50": 4025508.0
+   },
+   "round_ms": {
+    "max": 14039.705929,
+    "mean": 14022.056891,
+    "p50": 14039.705929
+   },
+   "target_minflt": {
+    "max": 35.0,
+    "mean": 34.0,
+    "p50": 35.0
+   }
+  },
+  "pid": 11658,
+  "refused_reads_total": 0,
+  "rounds": 3,
+  "verify": {
+   "catchup_round_ms": 14632.268564,
+   "common_objects_size_differs": 33,
+   "edges_only_fresh_between_common": 0,
+   "edges_only_incremental_between_common": 0,
+   "fresh_edges": 26655316,
+   "fresh_objects": 13561955,
+   "fresh_walk_s": 34.422384002,
+   "incremental_edges": 26655314,
+   "incremental_objects": 13561953,
+   "incremental_objects_before_sweep": 13561953,
+   "only_fresh": 2,
+   "only_fresh_by_type": {
+    "float": 2
+   },
+   "only_fresh_referrers": [
+    {
+     "addr": 140219021893824,
+     "fresh_edges": 12,
+     "incremental_edges": 11,
+     "incremental_edges_to_dead": 0,
+     "incremental_edges_to_not_fresh": 0,
+     "missing_targets": 1,
+     "type": "dict"
+    },
+    {
+     "addr": 140219024079936,
+     "fresh_edges": 12,
+     "incremental_edges": 11,
+     "incremental_edges_to_dead": 0,
+     "incremental_edges_to_not_fresh": 0,
+     "missing_targets": 1,
+     "type": "dict"
+    }
+   ],
+   "only_incremental": 0,
+   "only_incremental_by_type": {},
+   "only_incremental_sample": [],
+   "swept_unreachable": 0,
+   "top20_max_relative_retained_diff": 5.920713192194808e-05,
+   "top20_overlap": 20,
+   "top_fresh": [
+    {
+     "addr": 140219024355136,
+     "count": 13526359,
+     "retained": 1004659201,
+     "type_name": "dict"
+    },
+    {
+     "addr": 140219023736960,
+     "count": 5999867,
+     "retained": 579297752,
+     "type_name": "dict"
+    },
+    {
+     "addr": 140219026070720,
+     "count": 2000062,
+     "retained": 104450396,
+     "type_name": "list"
+    },
+    {
+     "addr": 140219023751808,
+     "count": 22137,
+     "retained": 1297220,
+     "type_name": "dict"
+    },
+    {
+     "addr": 140219024197760,
+     "count": 4999,
+     "retained": 945832,
+     "type_name": "list"
+    },
+    {
+     "addr": 140217943072768,
+     "count": 4096,
+     "retained": 356903,
+     "type_name": "list"
+    },
+    {
+     "addr": 140219023726672,
+     "count": 1954,
+     "retained": 150670,
+     "type_name": "module"
+    },
+    {
+     "addr": 140219023752256,
+     "count": 1953,
+     "retained": 150598,
+     "type_name": "dict"
+    },
+    {
+     "addr": 140219023734032,
+     "count": 828,
+     "retained": 122632,
+     "type_name": "module"
+    },
+    {
+     "addr": 140219024355200,
+     "count": 827,
+     "retained": 122560,
+     "type_name": "dict"
+    }
+   ],
+   "top_incremental": [
+    {
+     "addr": 140219024355136,
+     "count": 13526357,
+     "retained": 1004659285,
+     "type_name": "dict"
+    },
+    {
+     "addr": 140219023736960,
+     "count": 5999865,
+     "retained": 579297780,
+     "type_name": "dict"
+    },
+    {
+     "addr": 140219026070720,
+     "count": 2000062,
+     "retained": 104450396,
+     "type_name": "list"
+    },
+    {
+     "addr": 140219023751808,
+     "count": 22137,
+     "retained": 1297220,
+     "type_name": "dict"
+    },
+    {
+     "addr": 140219024197760,
+     "count": 4999,
+     "retained": 945888,
+     "type_name": "list"
+    },
+    {
+     "addr": 140217943072768,
+     "count": 4096,
+     "retained": 356903,
+     "type_name": "list"
+    },
+    {
+     "addr": 140219023726672,
+     "count": 1954,
+     "retained": 150670,
+     "type_name": "module"
+    },
+    {
+     "addr": 140219023752256,
+     "count": 1953,
+     "retained": 150598,
+     "type_name": "dict"
+    },
+    {
+     "addr": 140219023734032,
+     "count": 828,
+     "retained": 122632,
+     "type_name": "module"
+    },
+    {
+     "addr": 140219024355200,
+     "count": 827,
+     "retained": 122560,
+     "type_name": "dict"
+    }
+   ],
+   "type_count_diffs": {
+    "float": {
+     "fresh": 2000169,
+     "incremental": 2000134
+    },
+    "int": {
+     "fresh": 2017699,
+     "incremental": 2017732
+    }
+   }
+  },
+  "watch_cpu_s": 42.044598,
+  "watch_cpu_share": 0.9706693055584968,
+  "watch_wall_s": 43.315058753,
+  "watcher_maxrss_mb": 6704.33203125
+ },
+ "on": {
+  "msgs_per_s_mean": 549238.8571428572,
+  "msgs_per_s": [
+   556288,
+   557568,
+   584448,
+   379904,
+   572672,
+   582144,
+   582656,
+   517632,
+   565504,
+   504832,
+   575488,
+   532224,
+   548864,
+   567552,
+   578048,
+   514304,
+   585984,
+   482048,
+   501760,
+   576768,
+   560128,
+   563712,
+   599296,
+   605952,
+   596736,
+   524800,
+   512000,
+   549376
+  ],
+  "minflt_per_s": 2.412579428766331
+ },
+ "during_full_walk": {
+  "msgs_per_s_mean": 552738.5945945946,
+  "msgs_per_s": [
+   589568,
+   515328,
+   516864,
+   549632,
+   490240,
+   519680,
+   439808,
+   424448,
+   591872,
+   593152,
+   595200,
+   594176,
+   578048,
+   592128,
+   584192,
+   593664,
+   596224,
+   566528,
+   552192,
+   546304,
+   530432,
+   498176,
+   577792,
+   575488,
+   555264,
+   485376,
+   548864,
+   546048,
+   590336,
+   592384,
+   588032,
+   572160,
+   536576,
+   536064,
+   541440,
+   599552,
+   548096
+  ]
+ },
+ "watch_wall_s": 157.96101140975952,
+ "off_after": {
+  "seconds": 10.001175880432129,
+  "msgs_per_s_mean": 554865.7777777778,
+  "msgs_per_s": [
+   557312,
+   589568,
+   589312,
+   508672,
+   579328,
+   575488,
+   534016,
+   587776,
+   472320
+  ],
+  "minflt_per_s": 2.3997178218770623
+ }
+}
