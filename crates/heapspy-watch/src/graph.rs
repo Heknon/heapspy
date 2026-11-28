@@ -221,6 +221,9 @@ pub struct Graph {
     pub long_offsets: Option<(u64, u64)>,
     /// Pages whose content changed this round (set by the filter).
     written: FastSet<u64>,
+    /// Type ids of objects whose slots hold temporaries (frames,
+    /// generators, coroutines).
+    temp_types: FastSet<u32>,
     /// Slots the graph changed at since [`Graph::dom_reset`], for the
     /// incremental dominator update (`incdom`): every slot whose edges
     /// changed, that gained or lost a referrer (or its place among the
@@ -559,6 +562,12 @@ impl Graph {
 
     pub fn refresh_type_names(&mut self, sess: &Session<'_, '_>) {
         for (id, n) in sess.type_names() {
+            if matches!(
+                n.as_str(),
+                "frame" | "generator" | "coroutine" | "async_generator"
+            ) {
+                self.temp_types.insert(id.0);
+            }
             self.type_names.entry(id.0).or_insert(n);
         }
     }
@@ -1133,14 +1142,19 @@ impl Graph {
 
     /// What the graph knows about edge target `t` (read-only): unknown, a
     /// known object, or a known leaf checked against memory.
-    fn probe(&self, src: &Tracer, t: u64) -> Probe {
+    fn probe(&self, src: &Tracer, t: u64, unmoved: bool) -> Probe {
         let Some(&x) = self.map.get(&t) else {
             return Probe::New;
         };
         let n = &self.nodes[x as usize];
-        // A leaf on a page nobody wrote since the last round is the leaf
-        // it was (and reading it would fetch a page for nothing).
-        if n.leafy == 0 || !self.written.contains(&(t / PAGE)) {
+        if n.leafy == 0 {
+            return Probe::Known;
+        }
+        // Behind a pointer that did not move, a leaf on a page this
+        // round's scan did not find written is the leaf it was. A pointer
+        // that moved may have been read after the scan (the target runs),
+        // and then the page can have been written since: always look.
+        if unmoved && !self.written.contains(&(t / PAGE)) {
             return Probe::Known;
         }
         // Same type, and the same size (int) or length and kind (str, bytes)?
@@ -1188,7 +1202,7 @@ impl Graph {
 
     /// Whether edge target `t` is not in the graph (as the object it is now).
     fn unknown(&mut self, src: &Tracer, t: u64) -> bool {
-        let p = self.probe(src, t);
+        let p = self.probe(src, t, false);
         self.settle(p)
     }
 
@@ -1230,23 +1244,29 @@ impl Graph {
                 let aligned = n.edges.len() == t.len() && t.len() <= u16::MAX as usize;
                 // A pointer that did not move can still have a new
                 // object behind it: a leaf is not watched, and a slot that
-                // holds temporaries (a frame's stack, a list used as one)
-                // sees one freed and another built at the same address.
-                // So unmoved pointers to leaves on written pages are
-                // probed too, and count as moved when the leaf is gone.
+                // holds temporaries sees one freed and another built at
+                // the same address. That is routine for a frame's stack
+                // and locals (and a generator's, which embeds a frame),
+                // so there the unmoved pointers to leaves on written
+                // pages are probed too, and count as moved when the leaf
+                // is gone. Elsewhere it takes a remove-then-add of the same
+                // slot with the block reused in between, and probing every
+                // leaf pointer of every changed object was a quarter of a
+                // hot round: not done (see the caveats in the doc).
+                let temps = self.temp_types.contains(&n.type_id.0);
                 let mut moved: Vec<(u16, u64)> = Vec::new();
                 let mut probes: Vec<(u64, Probe)> = Vec::new();
                 for (i, &a) in t.iter().enumerate() {
                     let unmoved_leaf = aligned && {
                         let o = &self.nodes[n.edges[i] as usize];
                         o.live && o.addr == a && {
-                            if o.leafy == 0 {
+                            if o.leafy == 0 || !temps {
                                 continue;
                             }
                             true
                         }
                     };
-                    let p = self.probe(src, a);
+                    let p = self.probe(src, a, unmoved_leaf);
                     if !unmoved_leaf || matches!(p, Probe::Stale(_)) {
                         moved.push((i as u16, a));
                     }
