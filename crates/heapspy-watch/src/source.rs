@@ -22,9 +22,11 @@ const MAX_PAGES: usize = 65536;
 // read log thread-local takes two lock round trips off every field read
 // (they were 15% of the watcher's samples). A second Tracer in the same
 // thread would share them; there is only one.
+/// The generation it was filled in, and the pages (`None`: unreadable).
+type PageCache = (u64, crate::graph::FastMap<u64, Option<Box<[u8]>>>);
+
 thread_local! {
-    static CACHE: RefCell<(u64, crate::graph::FastMap<u64, Option<Box<[u8]>>>)> =
-        RefCell::new((u64::MAX, Default::default()));
+    static CACHE: RefCell<PageCache> = RefCell::new((u64::MAX, Default::default()));
     static LOG: RefCell<Option<Vec<(u64, u32)>>> = const { RefCell::new(None) };
 }
 
