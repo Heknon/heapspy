@@ -32,6 +32,32 @@ fn split<T: Sync, R: Send>(threads: usize, items: &[T], f: &(impl Fn(&T) -> R + 
     })
 }
 
+/// `f` over `items` in batches of `size` on `threads` threads (each batch
+/// gives one result per item); results in order.
+pub fn map_batches<T: Sync, R: Send>(
+    threads: usize,
+    items: &[T],
+    size: usize,
+    f: impl Fn(&[T]) -> Vec<R> + Sync,
+) -> Vec<R> {
+    let run = |part: &[T]| -> Vec<R> { part.chunks(size).flat_map(&f).collect() };
+    if threads <= 1 || items.len() < MIN_ITEMS {
+        return run(items);
+    }
+    let per = items.len().div_ceil(threads);
+    let run = &run;
+    std::thread::scope(|s| {
+        let mut parts = items.chunks(per);
+        let first = parts.next().unwrap_or(&[]);
+        let handles: Vec<_> = parts.map(|c| s.spawn(move || run(c))).collect();
+        let mut out = run(first);
+        for h in handles {
+            out.extend(h.join().expect("parallel phase panicked"));
+        }
+        out
+    })
+}
+
 /// [`map`] for few, large items (no minimum count).
 pub fn map_n<T: Sync, R: Send>(threads: usize, items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
     if threads <= 1 || items.len() < 2 {

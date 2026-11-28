@@ -121,6 +121,8 @@ pub struct PhaseMs {
     /// Edge patching and in-degrees.
     pub edges: f64,
     pub sweep: f64,
+    /// Baselines of never-written pages (see `Graph::seed`).
+    pub seed: f64,
 }
 
 fn ms(t: std::time::Instant) -> f64 {
@@ -221,6 +223,12 @@ pub struct Graph {
     pub long_offsets: Option<(u64, u64)>,
     /// Pages whose content changed this round (set by the filter).
     written: FastSet<u64>,
+    /// Leaf addresses checked against memory this round.
+    verified: FastSet<u64>,
+    /// Pages with entries that have no baseline yet (see [`Graph::seed`]),
+    /// and those given one last round.
+    unseeded: Option<Vec<u64>>,
+    provisional: Vec<u64>,
     /// Type ids of objects whose slots hold temporaries (frames,
     /// generators, coroutines).
     temp_types: FastSet<u32>,
@@ -332,6 +340,17 @@ fn footprint_ranges(addr: u64, log: &[(u64, u32)], targets: &[u64], out: &mut Ve
         if !own && len <= 16 && i > 0 && s < ts[i - 1] + 32 {
             continue;
         }
+        // A longer read that starts inside the head of an edge target is
+        // the walker looking into that object (a key string's text for a
+        // label, a closure tuple's cells). What it finds there is that
+        // object's business, and its bytes include reference counts that
+        // nothing masks when the target is an unwatched leaf: one dict
+        // creation bumping a shared key string's count made every dict
+        // with a key on that page look changed (1.2M walker parses in one
+        // round on the cold heap).
+        if !own && len <= 4096 && i > 0 && s < ts[i - 1] + 64 {
+            continue;
+        }
         let end = s.saturating_add(len as u64);
         let mut p = s / PAGE;
         while p * PAGE < end {
@@ -411,6 +430,10 @@ pub fn leaf_token(sess: &mut Session<'_, '_>, addr: u64, type_addr: u64, p: &Par
     }
     sess.leaf_token(addr, type_addr).unwrap_or(0)
 }
+
+/// Words read from the start of a leaf to check it: its header and what
+/// fixes its size (an int's tag, a str's length and state, a bytes' length).
+const LEAF_WORDS: usize = 6;
 
 /// A token folded to the 32 bits a node keeps (never 0).
 fn leaf_tok(token: u64) -> u32 {
@@ -1143,43 +1166,80 @@ impl Graph {
     /// What the graph knows about edge target `t` (read-only): unknown, a
     /// known object, or a known leaf checked against memory.
     fn probe(&self, src: &Tracer, t: u64, unmoved: bool) -> Probe {
-        let Some(&x) = self.map.get(&t) else {
-            return Probe::New;
-        };
+        match self.map.get(&t) {
+            Some(&x) => self.probe_slot(src, x, t, unmoved),
+            None => Probe::New,
+        }
+    }
+
+    /// [`Graph::probe`] once the address is known to be slot `x`.
+    fn probe_slot(&self, src: &Tracer, x: u32, t: u64, unmoved: bool) -> Probe {
         let n = &self.nodes[x as usize];
         if n.leafy == 0 {
-            return Probe::Known;
+            return Probe::Known(x);
         }
-        // Behind a pointer that did not move, a leaf on a page this
-        // round's scan did not find written is the leaf it was. A pointer
-        // that moved may have been read after the scan (the target runs),
-        // and then the page can have been written since: always look.
-        if unmoved && !self.written.contains(&(t / PAGE)) {
-            return Probe::Known;
+        if unmoved {
+            // Behind a pointer that did not move (looked at for frames
+            // only, every round), a leaf on a page this round's scan did
+            // not find written is the leaf it was; else this round's copy
+            // of its page says.
+            if !self.written.contains(&(t / PAGE)) {
+                return Probe::Known(x);
+            }
+            return self.probe_leaf(x, &|off| src.read_u64(t + off).ok());
         }
-        // Same type, and the same size (int) or length and kind (str, bytes)?
-        if !live_at(src, t, n.type_addr) {
+        // A pointer that moved: read the leaf now. This round's copy of
+        // its page may be older than the pointer (pages are copied one
+        // after another while the target runs), and nothing looks at an
+        // unwatched leaf again while the pointer stays.
+        let w = src.fresh::<LEAF_WORDS>(&[t]).pop().flatten();
+        self.probe_fresh(x, w)
+    }
+
+    /// [`Graph::probe_leaf`] on words just read from the leaf's start.
+    fn probe_fresh(&self, x: u32, w: Option<[u64; LEAF_WORDS]>) -> Probe {
+        let Some(w) = w else {
+            return Probe::Stale(x);
+        };
+        self.probe_leaf(x, &|off| {
+            // Whole words only (every offset used is one); else unknown.
+            (off % 8 == 0)
+                .then(|| w.get(off as usize / 8).copied())
+                .flatten()
+        })
+    }
+
+    /// Is the leaf at slot `x` still what memory holds? `rd(off)` is the
+    /// word at that offset from its start. Same type, and the same size
+    /// (int) or length and kind (str, bytes).
+    fn probe_leaf(&self, x: u32, rd: &dyn Fn(u64) -> Option<u64>) -> Probe {
+        let n = &self.nodes[x as usize];
+        let (Some(refcnt), Some(t)) = (rd(0), rd(8)) else {
+            return Probe::Stale(x);
+        };
+        let immortal = (refcnt as u32 as i32) < 0;
+        if t != n.type_addr || !(immortal || (refcnt != 0 && refcnt >> 32 == 0)) {
             return Probe::Stale(x);
         }
-        let token = match (n.leafy, self.str_offsets) {
-            (1, _) => {
-                return match self.leaf_size(src, t, 1) {
-                    Some(sz) if sz != n.size => Probe::Size(x, sz),
-                    _ => Probe::Known,
+        let token = match (n.leafy, self.str_offsets, self.long_offsets) {
+            (1, _, Some((tag, digits))) => {
+                return match rd(tag) {
+                    Some(t) if digits + 4 * (t >> 3).clamp(1, 1 << 28) != n.size => {
+                        Probe::Size(x, digits + 4 * (t >> 3).clamp(1, 1 << 28))
+                    }
+                    _ => Probe::Known(x),
                 }
             }
-            (3, Some((len, state))) => src.read_u64(t + len).ok().and_then(|l| {
-                let st = src.read_u32(t + state).ok()?;
-                Some(heapspy_reader::cpython::leaf_token_str(l, st))
+            (3, Some((len, state)), _) => rd(len).and_then(|l| {
+                // The state is a 32-bit field.
+                let st = rd(state & !7)? >> ((state % 8) * 8);
+                Some(heapspy_reader::cpython::leaf_token_str(l, st as u32))
             }),
-            (4, _) => src
-                .read_u64(t + 16)
-                .ok()
-                .map(heapspy_reader::cpython::leaf_token_bytes),
-            _ => return Probe::Known,
+            (4, _, _) => rd(16).map(heapspy_reader::cpython::leaf_token_bytes),
+            _ => return Probe::Known(x),
         };
         match token {
-            Some(tk) if leaf_tok(tk) == n.fp_sig => Probe::Known,
+            Some(tk) if leaf_tok(tk) == n.fp_sig => Probe::Known(x),
             _ => Probe::Stale(x),
         }
     }
@@ -1187,7 +1247,7 @@ impl Graph {
     /// Apply a [`Probe`]; true if `t` has to be discovered as a new object.
     fn settle(&mut self, p: Probe) -> bool {
         match p {
-            Probe::Known => false,
+            Probe::Known(_) => false,
             Probe::New => true,
             Probe::Stale(x) => {
                 self.remove(x);
@@ -1202,8 +1262,194 @@ impl Graph {
 
     /// Whether edge target `t` is not in the graph (as the object it is now).
     fn unknown(&mut self, src: &Tracer, t: u64) -> bool {
+        // A leaf already read this round (a shared key string has
+        // thousands of referrers) is not read again.
+        if self.verified.contains(&t) {
+            return false;
+        }
         let p = self.probe(src, t, false);
+        if let Probe::Known(x) | Probe::Size(x, _) = p {
+            if self.nodes[x as usize].leafy != 0 {
+                self.verified.insert(t);
+            }
+        }
         self.settle(p)
+    }
+
+    /// Before the filter: drop the baselines taken last round for pages
+    /// that turn out to have been written since (see [`Graph::seed`]).
+    fn unseed(&mut self, dirty: &FastSet<u64>) {
+        for p in std::mem::take(&mut self.provisional) {
+            if dirty.contains(&p) {
+                self.page_hash.remove(&p);
+                if let Some(v) = self.footprint.get_mut(&p) {
+                    for e in v.iter_mut() {
+                        e.slice = 0;
+                        e.shape = 0;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Take baselines (masked page hash, slice hashes) of some pages that
+    /// have never been written since the full walk and were not written
+    /// this round: their bytes are what the walk parsed. Without one, the
+    /// first write to a page makes every object on it look changed, and
+    /// the target's first full garbage collection, which rewrites the GC
+    /// links of every object, sent the whole cold heap through the walker
+    /// (1.2M parses, 5 s, on the 300 MiB heap). With one, a page whose
+    /// only writes are reference counts and GC links is skipped.
+    /// A baseline is provisional for a round: the page may have been
+    /// written between this round's scan and the read here, which the next
+    /// scan reports; [`Graph::unseed`] drops it then.
+    fn seed(&mut self, src: &Tracer, dirty: &FastSet<u64>, threads: usize) {
+        const PER_ROUND: usize = 16384;
+        if self.unseeded.is_none() {
+            let mut v: Vec<u64> = self.footprint.keys().copied().collect();
+            v.sort_unstable_by(|a, b| b.cmp(a));
+            self.unseeded = Some(v);
+        }
+        let mut jobs: Vec<(u64, Vec<Fp>)> = Vec::new();
+        let mut later: Vec<u64> = Vec::new();
+        while jobs.len() < PER_ROUND {
+            let Some(p) = self.unseeded.as_mut().and_then(|v| v.pop()) else {
+                break;
+            };
+            if self.page_hash.contains_key(&p) {
+                continue;
+            }
+            if dirty.contains(&p) {
+                // Written this round without a hash (a read that failed):
+                // try again another round.
+                later.push(p);
+                continue;
+            }
+            if let Some(e) = self.footprint.remove(&p) {
+                jobs.push((p, e));
+            }
+        }
+        if let Some(v) = self.unseeded.as_mut() {
+            v.extend(later);
+        }
+        if jobs.is_empty() {
+            return;
+        }
+        let none = FastMap::default();
+        let ctx = PageCtx {
+            src,
+            given: &none,
+            page_hash: &self.page_hash,
+            nodes: &self.nodes,
+            slice_filter: self.slice_filter,
+            types: false,
+        };
+        let outs = crate::par::map_mut(threads, &mut jobs, |(p, entries)| ctx.page(*p, entries));
+        for ((p, entries), o) in jobs.into_iter().zip(outs) {
+            if !entries.is_empty() {
+                self.footprint.insert(p, entries);
+            }
+            if let Some(h) = o.hash {
+                self.page_hash.insert(p, h);
+                self.provisional.push(p);
+            }
+        }
+    }
+
+    /// [`Graph::check`] for a batch of candidates, with the memory each
+    /// step is about to touch requested ahead of time: the checks of one
+    /// object wait on a chain of cache misses (its node, its edge words,
+    /// its targets' nodes, the address map), and done one object at a
+    /// time nothing overlaps them. Group prefetching, as in hash joins.
+    fn check_batch(&self, src: &Tracer, batch: &[u32], slow: &FastSet<u32>) -> Vec<Check> {
+        for &s in batch {
+            prefetch(&self.nodes[s as usize]);
+        }
+        for &s in batch {
+            let n = &self.nodes[s as usize];
+            prefetch(n.edges.as_ptr());
+            if let Some(ew) = &n.ewords {
+                prefetch(ew.as_ptr());
+            }
+        }
+        for &s in batch {
+            for &e in self.nodes[s as usize].edges.iter().take(16) {
+                prefetch(&self.nodes[e as usize]);
+            }
+        }
+        let mut out: Vec<Check> = batch
+            .iter()
+            .map(|&s| self.check(src, s, !slow.contains(&s)))
+            .collect();
+        // The lookups of every pointer that moved, stage by stage: the
+        // address map (a tight loop the CPU overlaps), then the nodes
+        // found, then what memory says about them.
+        let mut slots: Vec<u32> = Vec::new();
+        for c in &out {
+            if let Check::Pending(_, _, pend) = c {
+                slots.extend(
+                    pend.iter()
+                        .map(|p| self.map.get(&p.1).copied().unwrap_or(NONE)),
+                );
+            }
+        }
+        for &x in &slots {
+            if x != NONE {
+                prefetch(&self.nodes[x as usize]);
+            }
+        }
+        // Leaves behind moved pointers are read fresh, in one batch.
+        let mut k = 0;
+        let mut want: Vec<u64> = Vec::new();
+        for c in &out {
+            if let Check::Pending(_, _, pend) = c {
+                for &(_, a, unmoved) in pend {
+                    let x = slots[k];
+                    k += 1;
+                    if !unmoved && x != NONE && self.nodes[x as usize].leafy != 0 {
+                        want.push(a);
+                    }
+                }
+            }
+        }
+        let mut fresh = src.fresh::<LEAF_WORDS>(&want).into_iter();
+        let mut k = 0;
+        for c in out.iter_mut() {
+            let Check::Pending(tracked, all, pend) = c else {
+                continue;
+            };
+            let mut moved: Vec<(u16, u64, u32)> = Vec::with_capacity(pend.len());
+            let mut probes: Vec<(u64, Probe)> = Vec::new();
+            for &(i, a, unmoved_leaf) in pend.iter() {
+                let x = slots[k];
+                k += 1;
+                let p = if x == NONE {
+                    Probe::New
+                } else if !unmoved_leaf && self.nodes[x as usize].leafy != 0 {
+                    self.probe_fresh(x, fresh.next().flatten())
+                } else {
+                    self.probe_slot(src, x, a, unmoved_leaf)
+                };
+                if !unmoved_leaf || matches!(p, Probe::Stale(_)) {
+                    // The slot found, for the edge patch (NONE: to be
+                    // looked up once new objects are in).
+                    let hint = match p {
+                        Probe::Known(x) | Probe::Size(x, _) => x,
+                        _ => NONE,
+                    };
+                    moved.push((i, a, hint));
+                }
+                if !matches!(p, Probe::Known(_)) {
+                    probes.push((a, p));
+                }
+            }
+            let t = match all.take() {
+                Some(t) => Moved::All(t),
+                None => Moved::Some(moved),
+            };
+            *c = Check::Fast(*tracked, t, probes);
+        }
+        out
     }
 
     /// The header checks of a candidate before it is re-read: freed, an
@@ -1254,8 +1500,10 @@ impl Graph {
                 // leaf pointer of every changed object was a quarter of a
                 // hot round: not done (see the caveats in the doc).
                 let temps = self.temp_types.contains(&n.type_id.0);
-                let mut moved: Vec<(u16, u64)> = Vec::new();
-                let mut probes: Vec<(u64, Probe)> = Vec::new();
+                // (position, new value, the pointer did not move). The
+                // lookups are left to `check_batch`, which does them for
+                // many objects at once.
+                let mut pend: Vec<(u16, u64, bool)> = Vec::new();
                 for (i, &a) in t.iter().enumerate() {
                     let unmoved_leaf = aligned && {
                         let o = &self.nodes[n.edges[i] as usize];
@@ -1266,20 +1514,10 @@ impl Graph {
                             true
                         }
                     };
-                    let p = self.probe(src, a, unmoved_leaf);
-                    if !unmoved_leaf || matches!(p, Probe::Stale(_)) {
-                        moved.push((i as u16, a));
-                    }
-                    if !matches!(p, Probe::Known) {
-                        probes.push((a, p));
-                    }
+                    pend.push((i as u16, a, unmoved_leaf));
                 }
-                let t = if aligned {
-                    Moved::Some(moved)
-                } else {
-                    Moved::All(t)
-                };
-                return Check::Fast(tracked, t, probes);
+                let all = (!aligned).then_some(t);
+                return Check::Pending(tracked, all, pend);
             }
         }
         if self.type_name(n.type_id) == "list" {
@@ -1522,6 +1760,20 @@ impl Graph {
         let threads = pool.map_or(1, |p| p.workers);
         let mut st = PatchStats::default();
         let mut changed_pages: FastSet<u64> = FastSet::default();
+        self.verified.clear();
+        // Baselines of never-written pages (while any are left to take).
+        let seeding = !off("SEED")
+            && self.mask
+            && (!self.provisional.is_empty()
+                || self.unseeded.as_ref().is_none_or(|v| !v.is_empty()));
+        let dirty_set: FastSet<u64> = if seeding {
+            dirty_pages.iter().copied().collect()
+        } else {
+            FastSet::default()
+        };
+        if seeding {
+            self.unseed(&dirty_set);
+        }
         // 1. Candidates: the objects whose part of a changed page changed
         // (or, unmasked, every object whose footprint has a dirty page).
         let mut cands: Vec<u32> = Vec::new();
@@ -1575,13 +1827,18 @@ impl Graph {
         }
         st.candidates = cands.len() as u64;
         self.written = changed_pages;
+        if seeding {
+            let t = std::time::Instant::now();
+            self.seed(src, &dirty_set, threads);
+            tm.seed += ms(t);
+        }
 
         // 2. Re-read them. Freed ones go; the rest are parsed again: header
         // checks and the list path here, walker parses below (on the
         // workers when there are enough), then the graph is patched here.
         let mut reparsed: Vec<(u32, Vec<u64>)> = Vec::new();
         // Fast re-reads: only the edges that moved, by position.
-        let mut moved: Vec<(u32, Vec<(u16, u64)>)> = Vec::new();
+        let mut moved: Vec<(u32, Vec<(u16, u64, u32)>)> = Vec::new();
         let mut list_deltas: Vec<ListDelta> = Vec::new();
         let mut queue: Vec<(u64, u32)> = Vec::new();
         let mut seen: FastSet<u64> = FastSet::default();
@@ -1592,7 +1849,7 @@ impl Graph {
         let checks = {
             let g = &*self;
             let slow = &slow;
-            crate::par::map(threads, &cands, |&s| g.check(src, s, !slow.contains(&s)))
+            crate::par::map_batches(threads, &cands, 64, |b| g.check_batch(src, b, slow))
         };
         for (s, c) in cands.into_iter().zip(checks) {
             let tracked = match c {
@@ -1612,14 +1869,17 @@ impl Graph {
                     continue;
                 }
                 Check::Parse(tracked) => tracked,
+                Check::Pending(..) => unreachable!("resolved by check_batch"),
                 Check::Fast(tracked, targets, probes) => {
                     st.fast += 1;
                     st.reparsed += 1;
                     act.reparsed.push(s);
                     let n = &mut self.nodes[s as usize];
-                    let was_tracked = std::mem::replace(&mut n.tracked, tracked);
-                    if was_tracked && !tracked && n.indeg == 0 {
-                        self.pending.push(s);
+                    if n.tracked != tracked {
+                        n.tracked = tracked;
+                        if !tracked && n.indeg == 0 {
+                            self.pending.push(s);
+                        }
                     }
                     for (t, p) in probes {
                         if self.settle(p) && seen.insert(t) {
@@ -1838,23 +2098,40 @@ impl Graph {
                 h.changes += 1;
             }
         }
-        // Moved edges: look up the new targets (in parallel); patch in
-        // place when all are known, else rebuild the whole list below.
-        let looked = {
-            let g = &*self;
-            crate::par::map(threads, &moved, |(s, m)| {
-                if !g.nodes[*s as usize].live {
-                    return None;
+        // Moved edges: patch in place when every new target is in the
+        // graph, else rebuild the whole list below. The slot found by the
+        // check is used when it still is that object; nodes this loop is
+        // about to write are requested a few objects ahead.
+        const AHEAD: usize = 8;
+        for (k, (s, m)) in moved.iter().enumerate() {
+            if let Some((s2, m2)) = moved.get(k + AHEAD) {
+                prefetch(&self.nodes[*s2 as usize]);
+                for &(_, _, x) in m2 {
+                    if x != NONE {
+                        prefetch(&self.nodes[x as usize]);
+                    }
                 }
-                Some(
-                    m.iter()
-                        .map(|&(_, a)| g.map.get(&a).copied().unwrap_or(NONE))
-                        .collect::<Vec<u32>>(),
-                )
-            })
-        };
-        for ((s, m), new) in moved.into_iter().zip(looked) {
-            let Some(new) = new else { continue };
+            }
+            if let Some((s2, _)) = moved.get(k + AHEAD / 2) {
+                prefetch(self.nodes[*s2 as usize].edges.as_ptr());
+            }
+            let s = *s;
+            if !self.nodes[s as usize].live {
+                continue;
+            }
+            let new: Vec<u32> = m
+                .iter()
+                .map(|&(_, a, x)| {
+                    if x != NONE && {
+                        let n = &self.nodes[x as usize];
+                        n.live && n.addr == a
+                    } {
+                        x
+                    } else {
+                        self.map.get(&a).copied().unwrap_or(NONE)
+                    }
+                })
+                .collect();
             if new.contains(&NONE) {
                 // Some target is not in the graph: the edge list loses it,
                 // through the general path.
@@ -1864,7 +2141,7 @@ impl Graph {
                     .iter()
                     .map(|&o| self.nodes[o as usize].addr)
                     .collect();
-                for &(i, a) in &m {
+                for &(i, a, _) in m {
                     t[i as usize] = a;
                 }
                 reparsed.push((s, t));
@@ -1872,7 +2149,7 @@ impl Graph {
             }
             let mut edges = std::mem::take(&mut self.nodes[s as usize].edges);
             let mut any = false;
-            for (&(i, _), &x) in m.iter().zip(&new) {
+            for (&(i, _, _), &x) in m.iter().zip(&new) {
                 let old = std::mem::replace(&mut edges[i as usize], x);
                 if old != x {
                     any = true;
@@ -1895,6 +2172,7 @@ impl Graph {
                 h.changes += 1;
             }
         }
+        drop(moved);
         let changed = self.set_edges_many(&reparsed, threads, &mut st);
         for (&(s, _), c) in reparsed.iter().zip(changed) {
             if c {
@@ -2157,19 +2435,37 @@ enum Check {
     /// Only edge words changed: (tracked, the edge targets read again,
     /// what is not simply known among those that moved).
     Fast(bool, Moved, Vec<(u64, Probe)>),
+    /// [`Check::Fast`] before its lookups: (tracked, every target when
+    /// positions cannot be trusted, (position, value, did not move)).
+    Pending(bool, Option<Vec<u64>>, Vec<(u16, u64, bool)>),
+}
+
+/// Ask for the cache line at `p` ahead of use (no effect on the result).
+#[inline(always)]
+fn prefetch<T>(p: *const T) {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: a prefetch is a hint; it does not access memory and cannot
+    // fault, whatever the address.
+    unsafe {
+        core::arch::x86_64::_mm_prefetch(p as *const i8, core::arch::x86_64::_MM_HINT_T0);
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = p;
 }
 
 /// What a fast re-read found of an object's edge words.
 enum Moved {
-    /// Positions (in edge order) whose pointer changed, and the new value.
-    Some(Vec<(u16, u64)>),
+    /// Positions (in edge order) whose pointer changed, the new value,
+    /// and the slot it was found at (NONE: not in the graph then).
+    Some(Vec<(u16, u64, u32)>),
     /// Every target, when positions cannot be trusted.
     All(Vec<u64>),
 }
 
 /// See [`Graph::probe`].
 enum Probe {
-    Known,
+    /// In the graph (its slot).
+    Known(u32),
     New,
     /// A known leaf whose block now holds something else (its slot).
     Stale(u32),

@@ -201,6 +201,36 @@ impl Tracer {
         Some(out)
     }
 
+    /// `N` words at each of `addrs`, read from the target now (not from
+    /// this round's copies), a system call per 1024; `None` where the
+    /// memory is not readable.
+    pub fn fresh<const N: usize>(&self, addrs: &[u64]) -> Vec<Option<[u64; N]>> {
+        if addrs.is_empty() {
+            return Vec::new();
+        }
+        let len = 8 * N;
+        let mut buf = vec![0u8; addrs.len() * len];
+        let t = Instant::now();
+        let ok = self.inner.read_many(addrs, len, &mut buf);
+        self.nanos
+            .fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        self.calls
+            .fetch_add(addrs.len().div_ceil(1024) as u64, Ordering::Relaxed);
+        self.bytes.fetch_add(buf.len() as u64, Ordering::Relaxed);
+        buf.chunks_exact(len)
+            .zip(ok)
+            .map(|(b, ok)| {
+                ok.then(|| {
+                    let mut w = [0u64; N];
+                    for (o, c) in w.iter_mut().zip(b.chunks_exact(8)) {
+                        *o = u64::from_le_bytes(c.try_into().unwrap());
+                    }
+                    w
+                })
+            })
+            .collect()
+    }
+
     /// The words at `addrs` (8-aligned), `None` if one cannot be read.
     /// One lookup per run of addresses in the same bulk-fetched page;
     /// anything else goes through the ordinary cached read.

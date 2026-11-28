@@ -781,6 +781,27 @@ fn compare(
             }
         }
     }
+    // Who refers to the first few of those, in each graph (type: edges).
+    let indeg_referrers: Vec<serde_json::Value> = common
+        .iter()
+        .filter(|a| g.nodes[g.map[*a] as usize].indeg != f.nodes[f.map[*a] as usize].indeg)
+        .take(4)
+        .map(|a| {
+            let refs = |x: &Graph| {
+                let s = x.map[a];
+                let mut m: std::collections::BTreeMap<String, u32> = Default::default();
+                for n in x.nodes.iter().filter(|n| n.live) {
+                    let k = n.edges.iter().filter(|&&e| e == s).count() as u32;
+                    if k > 0 {
+                        *m.entry(x.type_name(n.type_id).to_string()).or_default() += k;
+                    }
+                }
+                (m, x.is_root(s))
+            };
+            let (gi, fi) = (refs(g), refs(f));
+            json!({"incremental": gi.0, "incremental_root": gi.1, "fresh": fi.0, "fresh_root": fi.1})
+        })
+        .collect();
     let (gd, fd): (DomResult, DomResult) = (dom::compute(g), dom::compute(f));
     let (gt, ft) = (dom::top_holders(g, &gd, 20), dom::top_holders(f, &fd, 20));
     let fset: FastMap<u64, u64> = ft.iter().map(|h| (h.addr, h.retained)).collect();
@@ -851,6 +872,7 @@ fn compare(
         "common_objects_size_differs": size_diff,
         "common_objects_indegree_differs": indeg_diff,
         "indegree_sample": indeg_sample,
+        "indegree_referrers": indeg_referrers,
         "top20_overlap": overlap,
         "top20_max_relative_retained_diff": max_rel,
         "top_incremental": gt.iter().take(10).collect::<Vec<_>>(),
