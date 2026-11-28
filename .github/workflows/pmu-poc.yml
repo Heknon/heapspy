@@ -1,0 +1,31 @@
+# One-off POC: hardware counters attributed to Python functions.
+# See examples/pmu-poc/run.sh. Runs only on the poc/pmu-python-stacks branch.
+name: pmu-poc
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [poc/pmu-python-stacks]
+
+jobs:
+  poc:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install perf
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq linux-tools-common "linux-tools-$(uname -r)" \
+            || sudo apt-get install -y -qq linux-tools-common linux-tools-azure
+      - name: Run
+        run: sudo SECS=15 PY=python3 bash examples/pmu-poc/run.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pmu-poc-${{ matrix.os }}
+          path: examples/pmu-poc/out/*.txt
