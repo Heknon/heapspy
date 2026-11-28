@@ -48,6 +48,10 @@ struct Args {
     /// at the end).
     #[arg(long, default_value_t = 0)]
     dominators_every: u32,
+    /// Always solve dominators from scratch (by default the tree is
+    /// updated from the last one when little changed).
+    #[arg(long)]
+    full_dominators: bool,
     /// One JSON line per round.
     #[arg(long)]
     log: Option<PathBuf>,
@@ -163,6 +167,9 @@ struct Round {
     target_minflt: u64,
     target_cpu_ticks: u64,
     late_ms: f64,
+    /// The dominator tree was updated this round, not solved in full.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dominators_update: Option<crate::incdom::Stats>,
 }
 
 pub fn main() -> Result<()> {
@@ -255,6 +262,7 @@ fn run(
     let walk_bytes = src.bytes.load(Ordering::Relaxed) - b0;
     let t0 = Instant::now();
     let mut d = dom::compute(&g);
+    g.dom_reset();
     let dom_ms = t0.elapsed().as_secs_f64() * 1e3;
     let edges = g.edge_count();
     eprintln!(
@@ -375,9 +383,33 @@ fn run(
                 drift.clear();
             }
         }
-        if a.dominators_every > 0 && g.round % a.dominators_every == 0 && job.is_none() {
+        let due = a.dominators_every > 0 && g.round % a.dominators_every == 0 && job.is_none();
+        // Few changes since the tree in hand: update it in place of a
+        // full solve (see `incdom`).
+        let touched = g.dom_touched().filter(|_| due && !a.full_dominators);
+        if let Some(touched) = touched {
+            let t = Instant::now();
+            let (res, st) = dom::update(&g, &d, touched);
+            d = res;
+            g.dom_reset();
+            let ms = t.elapsed().as_secs_f64() * 1e3;
+            rec.ms.dominators_ms = Some(ms);
+            rec.dominators_update = Some(st);
+            dom_times.push(ms);
+            if want_frames {
+                lay = Some(dom::layout(
+                    &g,
+                    &d,
+                    sess,
+                    a.frame_min_share,
+                    a.frame_max_nodes,
+                ));
+                drift.clear();
+            }
+        } else if due {
             let t = Instant::now();
             let p = dom::prepare(&g);
+            g.dom_reset();
             rec.ms.dominators_ms = Some(t.elapsed().as_secs_f64() * 1e3);
             job = Some(std::thread::spawn(move || {
                 let t = Instant::now();
@@ -457,12 +489,25 @@ fn run(
     if let Some(j) = job.take() {
         let _ = j.join();
     }
+    // One last update of the tree in hand, checked against a full solve.
+    let inc_check = g
+        .dom_touched()
+        .filter(|_| !a.full_dominators)
+        .map(|touched| {
+            let t = Instant::now();
+            let (res, st) = dom::update(&g, &d, touched);
+            (res, st, t.elapsed().as_secs_f64() * 1e3, touched.len())
+        });
     let t = Instant::now();
     let p = dom::prepare(&g);
     let prep_ms = t.elapsed().as_secs_f64() * 1e3;
     d = p.solve();
     let dom_end_ms = t.elapsed().as_secs_f64() * 1e3;
     dom_times.push(dom_end_ms);
+    let inc_check = inc_check.map(|(res, st, ms, touched)| {
+        json!({"ms": ms, "touched": touched, "stats": st,
+               "differs_from_full_solve": dom::differing(&res, &d)})
+    });
 
     let verify = if a.verify {
         Some(verify(a, src, rt, opts, sess, det, &mut g, pool)?)
@@ -483,6 +528,7 @@ fn run(
         "graph_mb": g.heap_bytes() as f64 / 1048576.0,
         "dominators_ms": dom_times,
         "dominators_end": {"prepare_ms": prep_ms, "total_ms": dom_end_ms, "objects": g.live},
+        "dominators_update_end": inc_check,
         "per_round": summarize(&rounds),
         "verify": verify,
     });
@@ -562,6 +608,7 @@ fn round(
             target_minflt: 0,
             target_cpu_ticks: 0,
             late_ms: 0.0,
+            dominators_update: None,
         },
         act,
     ))

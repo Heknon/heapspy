@@ -221,6 +221,11 @@ pub struct Graph {
     pub long_offsets: Option<(u64, u64)>,
     /// Pages whose content changed this round (set by the filter).
     written: FastSet<u64>,
+    /// Slots the graph changed at since [`Graph::dom_reset`], for the
+    /// incremental dominator update (`incdom`): every slot whose edges
+    /// changed, that gained or lost a referrer (or its place among the
+    /// roots), or that was removed. `None`: too many to be worth it.
+    dom_touched: Option<Vec<u32>>,
     /// `(length, state)` offsets of `PyASCIIObject`, when known.
     pub str_offsets: Option<(u64, u64)>,
     /// HEAPSPY_WATCH_DEBUG is set.
@@ -917,8 +922,9 @@ impl Graph {
             self.dec(x);
         }
         for &x in &new.added {
-            self.nodes[x as usize].indeg += 1;
+            self.inc(x);
         }
+        self.touch(slot);
         st.edges_removed += new.removed.len() as u64;
         st.edges_added += new.added.len() as u64;
         let changed = !(new.removed.is_empty() && new.added.is_empty());
@@ -952,24 +958,24 @@ impl Graph {
     }
 
     fn set_roots(&mut self, roots: Vec<(u64, RootKind, String)>) {
-        for &s in &self.root_set {
-            if let Some(n) = self.nodes.get_mut(s as usize) {
-                n.indeg = n.indeg.saturating_sub(1);
-                if n.indeg == 0 {
-                    self.pending.push(s);
-                }
-            }
-        }
-        self.root_set.clear();
+        let old = std::mem::take(&mut self.root_set);
         self.roots.clear();
+        let mut new: FastSet<u32> = FastSet::default();
         for (a, k, l) in roots {
             if let Some(&s) = self.map.get(&a) {
-                if self.root_set.insert(s) {
-                    self.nodes[s as usize].indeg += 1;
+                // A root counts as one referrer.
+                if new.insert(s) && !old.contains(&s) {
+                    self.inc(s);
                 }
                 self.roots.push((s, k, l));
             }
         }
+        for &s in &old {
+            if !new.contains(&s) && (s as usize) < self.nodes.len() {
+                self.dec(s);
+            }
+        }
+        self.root_set = new;
     }
 
     fn remove(&mut self, slot: u32) {
@@ -992,12 +998,9 @@ impl Graph {
             self.map.remove(&addr);
         }
         for &t in edges.iter() {
-            let m = &mut self.nodes[t as usize];
-            m.indeg = m.indeg.saturating_sub(1);
-            if m.indeg == 0 {
-                self.pending.push(t);
-            }
+            self.dec(t);
         }
+        self.touch(slot);
         self.dead += 1;
         self.live -= 1;
     }
@@ -1379,7 +1382,7 @@ impl Graph {
                     st.edges_removed += 1;
                 }
                 if new != NONE {
-                    self.nodes[new as usize].indeg += 1;
+                    self.inc(new);
                     st.edges_added += 1;
                 }
                 ls.slots[i] = new;
@@ -1404,6 +1407,8 @@ impl Graph {
         let n = &mut self.nodes[d.slot as usize];
         n.size = d.size;
         if changed || seeding.is_some() {
+            self.touch(d.slot);
+            let n = &mut self.nodes[d.slot as usize];
             n.edges = ls.slots.iter().copied().filter(|&x| x != NONE).collect();
             if let Some(old) = seeding {
                 // Seeding re-counts every item: only a real difference
@@ -1432,6 +1437,35 @@ impl Graph {
         if n.indeg == 0 {
             self.pending.push(s);
         }
+        self.touch(s);
+    }
+
+    fn inc(&mut self, s: u32) {
+        self.nodes[s as usize].indeg += 1;
+        self.touch(s);
+    }
+
+    /// Note that the dominator tree may have changed at `s`.
+    fn touch(&mut self, s: u32) {
+        if let Some(t) = self.dom_touched.as_mut() {
+            t.push(s);
+            // Past a quarter of the graph a full solve is no slower.
+            if t.len() as u64 > self.live / 4 + 4096 {
+                self.dom_touched = None;
+            }
+        }
+    }
+
+    /// Start collecting touched slots afresh (a dominator tree of the
+    /// graph as it is now is being computed).
+    pub fn dom_reset(&mut self) {
+        self.dom_touched = Some(Vec::new());
+    }
+
+    /// The slots touched since [`Graph::dom_reset`], or `None` if there
+    /// were too many (or collection never started).
+    pub fn dom_touched(&self) -> Option<&[u32]> {
+        self.dom_touched.as_deref()
     }
 
     /// One incremental round. `dirty_pages` are page numbers whose content
@@ -1808,7 +1842,7 @@ impl Graph {
                 if old != x {
                     any = true;
                     self.dec(old);
-                    self.nodes[x as usize].indeg += 1;
+                    self.inc(x);
                     st.edges_removed += 1;
                     st.edges_added += 1;
                 }
@@ -1818,6 +1852,7 @@ impl Graph {
             // Patched outside the plan: its signature is stale.
             n.edge_sig = 0;
             if any {
+                self.touch(s);
                 st.changed += 1;
                 act.changed.push(s);
                 let h = self.history.entry(s).or_default();

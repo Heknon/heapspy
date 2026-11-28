@@ -142,6 +142,120 @@ impl Prepared {
     }
 }
 
+/// The dominator tree of `g` now, from the tree `old` of the graph as it
+/// was when [`Graph::dom_reset`] was last called and the slots `touched`
+/// since (see [`crate::incdom`]): only the part of the tree the changes
+/// can have moved is solved again; retained sizes are summed over the
+/// whole tree (one pass).
+pub fn update(g: &Graph, old: &DomResult, touched: &[u32]) -> (DomResult, crate::incdom::Stats) {
+    // The old tree by slot (slots are never reused).
+    const OLD_ROOT: u32 = u32::MAX - 1;
+    let mut old_idom = vec![NONE; old.dense_of.len()];
+    for (d, &slot) in old.slot_of.iter().enumerate() {
+        let p = old.idom[d];
+        old_idom[slot as usize] = if p == NONE {
+            NONE
+        } else if p == old.root {
+            OLD_ROOT
+        } else {
+            old.slot_of[p as usize]
+        };
+    }
+    // The root's edges, as `prepare` gives them.
+    let mut root_edges: Vec<u32> = g.roots.iter().map(|r| r.0).collect();
+    root_edges.extend(
+        g.nodes
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| n.live && n.indeg == 0)
+            .map(|(i, _)| i as u32),
+    );
+    let now = crate::incdom::Now {
+        n: g.nodes.len() as u32,
+        alive: |v: u32| g.nodes[v as usize].live,
+        edges: |v: u32| &g.nodes[v as usize].edges[..],
+        root_edges: &root_edges,
+    };
+    let (idom_slot, st) = crate::incdom::update(&now, &old_idom, OLD_ROOT, touched);
+    drop(old_idom);
+
+    // Dense ids, as a full solve numbers them.
+    let mut dense_of = vec![NONE; g.nodes.len()];
+    let mut slot_of = Vec::with_capacity(g.live as usize + 1);
+    for (i, n) in g.nodes.iter().enumerate() {
+        if n.live {
+            dense_of[i] = slot_of.len() as u32;
+            slot_of.push(i as u32);
+        }
+    }
+    let n = slot_of.len();
+    let root = n as u32;
+    let slot_root = g.nodes.len() as u32;
+    let mut idom = vec![NONE; n + 1];
+    for (d, &s) in slot_of.iter().enumerate() {
+        let p = idom_slot[s as usize];
+        idom[d] = if p == NONE {
+            NONE
+        } else if p == slot_root {
+            root
+        } else {
+            dense_of[p as usize]
+        };
+    }
+    drop(idom_slot);
+    let (kids_start, kids) = children_index(&idom);
+    // Retained sizes: the tree top-down, then summed bottom-up.
+    let mut order: Vec<u32> = Vec::with_capacity(n + 1);
+    order.push(root);
+    let mut i = 0;
+    while i < order.len() {
+        let v = order[i] as usize;
+        order.extend_from_slice(&kids[kids_start[v] as usize..kids_start[v + 1] as usize]);
+        i += 1;
+    }
+    let mut retained = vec![0u64; n + 1];
+    let mut count = vec![0u32; n + 1];
+    for &v in order.iter().skip(1) {
+        retained[v as usize] = g.nodes[slot_of[v as usize] as usize].size;
+        count[v as usize] = 1;
+    }
+    count[n] = 1;
+    for &v in order.iter().skip(1).rev() {
+        let p = idom[v as usize] as usize;
+        retained[p] += retained[v as usize];
+        count[p] += count[v as usize];
+    }
+    let addr_of = slot_of.iter().map(|&s| g.nodes[s as usize].addr).collect();
+    (
+        DomResult {
+            dense_of,
+            slot_of,
+            addr_of,
+            idom,
+            retained,
+            count,
+            root,
+            round: g.round,
+            kids_start,
+            kids,
+        },
+        st,
+    )
+}
+
+/// How two results for the same graph differ: nodes whose immediate
+/// dominator, retained size or retained count is not the same.
+pub fn differing(a: &DomResult, b: &DomResult) -> u64 {
+    if a.slot_of != b.slot_of {
+        return u64::MAX;
+    }
+    (0..a.slot_of.len())
+        .filter(|&d| {
+            a.idom[d] != b.idom[d] || a.retained[d] != b.retained[d] || a.count[d] != b.count[d]
+        })
+        .count() as u64
+}
+
 pub fn compute(g: &Graph) -> DomResult {
     prepare(g).solve()
 }
