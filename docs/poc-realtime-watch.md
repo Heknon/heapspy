@@ -16,9 +16,12 @@ pauses the process 25–43 s. The watcher walks it once while it runs
 cold heap with kernel write tracking (7% of a core at 1 s rounds, 18% at
 0.25 s), matching a fresh walk of the stopped process to within one object.
 Without kernel help, hashing every page costs ~450 ms per round. When most
-of the heap changes every second (the hot workload), a round costs ~14 s on
-one thread and **~6 s with `--workers 3`** (2.4× on 3 cores; ~150k → ~280k
-objects re-read per second); the full walk drops from 39 to 26 s. CPython
+of the heap changes every second (the hot workload), a round cost ~14 s on
+one thread; parallel phases (`--workers 3`) brought it to ~6 s, and
+re-reading only the pointers that moved, without parsing the object again,
+to **~1.0–1.2 s** (results section 6), at which point the watcher keeps up
+with that workload, at a price to the target: ~200k write-protection
+faults per second and ~10–20% fewer messages/s. CPython
 3.13's object-creation hooks were measured too: they would only replace the
 "find new objects" step (2–14% of a round), cost the target 10–22% of its
 throughput once they record addresses, and say nothing about mutations or
@@ -133,6 +136,23 @@ here with an explanation. Three other detectors were measured:
    Everything that writes the graph (allocating nodes, the page index,
    in-degrees, the sweep) stays on one thread, in the same order as the
    single-threaded code, so results do not depend on N.
+   **Pointer-only re-reads.** Most changes replace a pointer and nothing
+   else (`d[k] = v`, `obj.x = v`). At parse time the watcher records which
+   word of memory each edge was read from, when every edge is a plain
+   field. On a changed page it hashes each object's bytes twice: as they
+   are, and with those words zeroed. If only the first hash changed, only
+   pointers did: the words are read again from the pages already fetched,
+   and the edges whose word moved are patched by position. No walker, no
+   new footprint. Anything else (a resize, a new key, a length) changes
+   the second hash and takes the walker as before.
+   **Unwatched leaves.** Ints, floats, and small exact `str` (compact
+   ASCII) and `bytes` objects have no edges and never change, and are only
+   in the graph while something points at them; they are nodes, but have
+   no entry in the page index. The re-read of whatever pointed at one is
+   what notices it going (its in-degree drops to zero). What that cannot
+   see is the leaf's block reused by another object, so a pointer that
+   newly lands on a known leaf checks its type and its length against
+   memory.
 4. **Dominators** run on demand from the cached graph with the analyzer's
    Lengauer–Tarjan code (`heapspy_analyzer::dominators`, made public). The
    graph is copied into CSR form on the round's thread and solved on another
@@ -167,7 +187,10 @@ All additive; `heapspy dump` output is unchanged (checked below).
   `cpython::Session` / `cpython::session()` API (parse one object, list GC
   objects, read roots, look up a dict key). `CounterReader::pools()` lists
   pymalloc pool headers; the arena-table code it shares with the counters
-  moved into a helper.
+  moved into a helper. `ParsedObject::exact` says whether every edge was
+  read from a field; `Session::leaf_token` identifies immutable leaves
+  (exact compact-ASCII `str`, exact `bytes`); `Session::type_id` maps a
+  type address to this session's id.
 - `heapspy-analyzer`: `pub mod dominators` (was private).
 
 ## Results
@@ -282,7 +305,7 @@ Each written page costs the target one minor fault per round: 610/s at 1 s
 rounds, 2,400/s at 0.25 s, 10,800/s on the hot heap; messages/s stayed
 within this VM's noise.
 
-### 3. After profiling and optimization (current code)
+### 3. After profiling and optimization
 
 | run | interval s | rounds | dirty pages / heap pages | dirty share | re-read objects | +added / −freed | MiB read | detect ms | reads ms | parse+patch ms | round ms | late ms |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -434,6 +457,101 @@ Windows) remains the detector; `PyRefTracer` is not worth its 10–22% target
 cost for this, except perhaps as an opt-in "exact allocation log" mode on a
 filtered set of types.
 
+### 6. Pointer-only re-reads and unwatched leaves (current code)
+
+Hot heap, 1 GiB, `uffdwp`, 1 s interval, `--workers 3` (watcher on CPUs
+1–3). Each row is the median round of a 60–100 s run of the code as it
+stood after that step; the VM's speed drifted by ±20% over the day, so
+steps were compared back to back and the last column is from those pairs.
+Raw data of the last rows: `poc-results/5-fast-path/`.
+
+| step | hot round, 3 workers | against the step before (same hour) |
+|---|---:|---|
+| one thread, everything parsed by the walker (section 3) | 14.2 s | |
+| parallel parse and read-only phases (section 4) | 6.0 s | 2.4× |
+| pointer-only re-reads | 4.0 s | 1.5× |
+| ints and floats unwatched | 4.1–4.2 s | ~1.0× (5.4 → 4.1 s in its pair) |
+| str and bytes unwatched; only moved edges patched | 2.3–2.4 s | 1.8× |
+| headers and pointers read straight from the fetched pages | 1.7 s (1.2–1.3 s in a quieter hour) | 1.4–1.5× |
+| leaf probe only where it is needed | **1.0–1.2 s** | ~1.1× |
+
+A round at the end (median ms, two runs): page fetch 272–277, filter
+483–510, header checks and pointer reads 200–250, walker parses 68–74,
+edge patching 194–255. 99.5% of re-reads take the pointer-only path
+(432k of 434k objects per round). Rounds of 1.0–1.2 s against a 1 s
+interval: the graph is about one round old, and no longer falls further
+behind as it did at 6 s.
+
+What it costs the target on this workload: 77% of the heap's pages are
+written every second, each round write-protects them again, and the
+target takes a minor fault on its next write to each: 150–167k faults/s,
+and 193–201k messages/s against ~255k before the watcher started
+(−20%; the "off" windows after the watcher were lower too, so −8 to −12%
+against the mean of both). On the cold heap nothing changed: ~40 ms
+rounds, 2.6k faults/s, messages/s within noise.
+
+Other numbers:
+
+- **Cold heap**: unchanged in back-to-back runs (40 against 41 ms per
+  round at 0.25 s with 3 workers in a slow hour; 22 ms in section 4's):
+  parsing a few thousand objects was not the bottleneck there.
+- **One thread, hot**: 9.4 s (measured before the last two steps), from
+  14.2 s.
+- **Memory**: the graph with its index is 1.88 GiB (1.79 before: edge
+  word addresses added ~290 MiB, unwatched leaves removed ~190 MiB of
+  index); watcher RSS during hot rounds 6.3–6.9 GiB with 3 workers,
+  because every written page of the round (~800 MiB) is held while it is
+  processed, on top of per-worker page caches.
+
+Correctness, incremental graph against a fresh walk of the stopped
+target (the check now also compares every object's in-degree):
+
+| run | objects inc / fresh | only inc | only fresh | edges differing | sizes differing | in-degrees differing |
+|---|---:|---:|---:|---:|---:|---:|
+| hot 1 GiB, 3 workers | 13,565,624 / 13,565,685 | 0 | 61 | 0 | 0 | 0 |
+| leak 2,000/s + batch job, 1 GiB ¹ | 13,939,053 / 13,939,054 | 0 | 1 | 0 | 0 | – |
+| pagehash, leak, 1 GiB ¹ | 13,879,029 / 13,879,029 | 0 | 0 | 0 | 0 | – |
+| hot 300 MiB with leak and batch job (3 runs) | 4.32M | 0 | 0–1 | 0 | 0 | 0–2 |
+| cold 300 MiB with leak and batch job (2 runs) | 4.32M | 0 | 0–1 | 0 | 0 | 0–60 |
+
+¹ Measured two steps earlier (before "headers from fetched pages").
+The 61 objects only in the fresh walk on the hot heap are the same kind
+as before (ints and tuples created between the catch-up round's reads).
+Differing in-degrees all belong to the one object not found yet.
+
+Things the comparison caught on the way, all fixed:
+
+- A slot that holds temporaries (a frame's stack and locals) keeps one
+  address while the object behind it is freed and another built: 10 dicts
+  were still labelled `str`. Frames, generators and coroutines now also
+  check their unmoved pointers to leaves on written pages.
+- "This page was not written, so the leaf is unchanged" is only true as
+  of the round's page scan, and a pointer can be read after it: 84 dicts
+  labelled `str` in one run. A pointer that moved is always checked
+  against memory.
+- An old bug: a list switching to slot-by-slot tracking counted every
+  item's in-degree twice (320k `Record`s with in-degree 2), so those
+  objects would never have been dropped as unreachable. Found only once
+  in-degrees were compared.
+- The bulk page fetch was capped at 512 MiB; a hot round writes 830 MiB,
+  and the rest went through per-thread caches one page per system call.
+
+**Incremental dominators** (`--incremental-dominators`, off by default;
+`incdom.rs`). The watcher records which objects' edges or referrers
+changed since the last dominator tree. Subtrees of the old tree with no
+such object are collapsed into their top node (which keeps the edges
+leaving the subtree), Lengauer–Tarjan runs on what is left, and nodes
+that end up under a collapsed top are placed inside it by a common-
+ancestor pass. It matches a full solve on 16,000 random change rounds in
+the unit test and on the real heap (0 of 4.3M nodes differ, checked at the
+end of every run). It is not faster here: on the 300 MiB cold heap an
+update takes 1.0–1.2 s against 0.8 s for a full solve (0.3 s copy + 0.5 s
+solve), because the heap is flat. A million records hang directly under
+two containers, every untouched record is still a node of the reduced
+graph (1.6M of 4.3M nodes, 5.5M edges), and the passes around the solve
+are single-threaded. It should pay on heaps with deep ownership; that was
+not measured.
+
 ## How the optimization rounds went
 
 Profiling inside the sandbox: `perf` is not installed and
@@ -501,7 +619,10 @@ Ranked by expected effect on this tool; "measured" means seen in this POC,
    - Prior art: Boehm GC's "virtual dirty bit" back ends (mprotect,
      soft-dirty, `GetWriteWatch`) in
      [os_dep.c](https://github.com/ivmai/bdwgc/blob/master/os_dep.c).
-2. **Object-level deltas instead of page-level re-parsing.** *Partly done
+2. **Object-level deltas instead of page-level re-parsing.** *Done for
+   pointer changes (results section 6): an object whose bytes changed only
+   at edge words is patched without a parse. Still parsed in full: any
+   change of shape, such as a dict gaining a key. Earlier,
    in the optimization rounds:* each object's footprint holds the byte
    ranges its parse read and their hash, so only objects whose bytes changed
    are re-read, and big lists are diffed slot by slot. Still to do: dicts
@@ -603,6 +724,20 @@ object-level deltas (item 2) or interpreter logs (item 6) change that.
   so a cycle created and dropped between two rounds is missed until the
   collector frees it (it never was reachable). Dropped untracked objects
   are found through in-degree, not a full reachability pass.
+- **A pointer that does not move.** The watcher learns that an object
+  was replaced from the pointer to it changing, or (for watched objects)
+  from its own bytes. If a slot is emptied and filled again between two
+  rounds and the new object lands at the old address, the pointer's value
+  is the same: an unwatched leaf there keeps its old type and size in
+  the graph until its holder is next re-read by the walker. Frames,
+  generators and coroutines are checked for this every time; dicts,
+  lists and instances are not (it was a quarter of a hot round's CPU).
+  It cannot hide growth: new objects are found through pointers that
+  did change. Leaves over 512 bytes and non-ASCII strings stay watched.
+- **Faster rounds cost the target more.** Each round re-arms write
+  protection on every page it saw written; on the hot heap at ~1 s rounds
+  that is ~200k faults/s in the target and 10–20% of its throughput.
+  Slower rounds (or a larger `--interval`) trade freshness for that.
 - **Memory.** The graph keeps roughly 100 bytes per object plus the
   footprint index; the full walk peaks well above that. Slots of freed
   objects are not reused.
