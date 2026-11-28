@@ -29,3 +29,23 @@ jobs:
         with:
           name: pmu-poc-${{ matrix.os }}
           path: examples/pmu-poc/out/*.txt
+
+  profilers:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Pyroscope server
+        run: |
+          docker run -d --name pyroscope -p 4040:4040 grafana/pyroscope:latest
+          for i in $(seq 30); do curl -sf localhost:4040/ready && break; sleep 2; done
+      - name: Install profilers
+        run: |
+          python3 -m venv /tmp/v
+          /tmp/v/bin/pip install -q pyroscope-io py-spy
+          /tmp/v/bin/pip list 2>/dev/null | grep -iE "pyroscope|py-spy"
+      - name: Bench
+        run: sudo env PATH=/tmp/v/bin:$PATH PY=/tmp/v/bin/python SECS=15 ROUNDS=3 bash examples/pmu-poc/bench_profilers.sh
+      - name: Did Pyroscope receive profiles?
+        if: always()
+        run: curl -s -X POST localhost:4040/querier.v1.QuerierService/LabelValues -H 'content-type: application/json' -d '{"name":"service_name"}' || true
