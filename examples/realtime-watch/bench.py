@@ -75,6 +75,7 @@ def main():
     ap.add_argument("--burst-every", type=float, default=0)
     ap.add_argument("--uffd-wp", action="store_true")
     ap.add_argument("--no-mask", action="store_true")
+    ap.add_argument("--watch-args", default="", help="extra heapspy-watch arguments")
     ap.add_argument("--interval", type=float, default=1.0)
     ap.add_argument("--duration", type=float, default=30)
     ap.add_argument("--detect", default="pagehash")
@@ -140,6 +141,7 @@ def main():
             cmd.append("--verify")
         if a.no_mask:
             cmd.append("--no-mask")
+        cmd += a.watch_args.split()
         if a.frames:
             cmd += ["--frames", a.frames]
         if a.frame_min_share is not None:

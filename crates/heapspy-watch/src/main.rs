@@ -12,6 +12,8 @@ mod detect;
 mod dom;
 #[cfg(target_os = "linux")]
 mod graph;
+#[cfg(all(target_os = "linux", feature = "profile"))]
+mod profile;
 #[cfg(target_os = "linux")]
 mod serve;
 #[cfg(target_os = "linux")]

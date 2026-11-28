@@ -19,6 +19,13 @@ use crate::dom::{self, DomResult, Layout};
 use crate::graph::{Activity, FastMap, FastSet, Graph, PatchStats};
 use crate::source::Tracer;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+enum Toggle {
+    Auto,
+    On,
+    Off,
+}
+
 #[derive(Parser, Debug)]
 #[command(
     name = "heapspy-watch",
@@ -67,6 +74,13 @@ struct Args {
     /// (off by default: they can hold user data).
     #[arg(long)]
     show_contents: bool,
+    /// Re-read only the objects whose own bytes on a changed page changed.
+    /// `auto`: on with kernel write tracking (uffdwp, softdirty), where a
+    /// page is judged on the same bytes the parse then reads; off with
+    /// pagehash, which judges pages on bytes from its earlier scan and was
+    /// not exact in one verification run of three.
+    #[arg(long, value_enum, default_value_t = Toggle::Auto)]
+    slice_filter: Toggle,
     /// Summary JSON written at the end.
     #[arg(long)]
     summary: Option<PathBuf>,
@@ -193,9 +207,18 @@ fn run(
     let t0 = Instant::now();
     let mut g = Graph::full_walk(sess, src);
     g.mask = !a.no_mask;
-    g.list_offsets = cpython::offsets_for(src, rt)
-        .ok()
-        .map(|o| (o.list_ob_item, o.list_allocated));
+    g.slice_filter = match a.slice_filter {
+        Toggle::On => true,
+        Toggle::Off => false,
+        Toggle::Auto => matches!(a.detect, Detect::Uffdwp | Detect::Softdirty),
+    };
+    if std::env::var_os("HEAPSPY_WATCH_DEBUG").is_some() {
+        g.slice_types = Some(FastMap::default());
+        g.debug = true;
+    }
+    let offs = cpython::offsets_for(src, rt).ok();
+    g.list_offsets = offs.as_ref().map(|o| (o.list_ob_item, o.list_allocated));
+    g.long_offsets = offs.as_ref().map(|o| (o.long_tag, o.long_digits));
     let walk = t0.elapsed();
     let walk_bytes = src.bytes.load(Ordering::Relaxed) - b0;
     let t0 = Instant::now();
@@ -244,6 +267,19 @@ fn run(
         ));
     }
 
+    // HEAPSPY_WATCH_PROFILE=prefix (built with --features profile):
+    // sample the watch loop and write prefix.svg and prefix.txt at the end.
+    #[cfg(feature = "profile")]
+    let prof = std::env::var("HEAPSPY_WATCH_PROFILE").ok().map(|p| {
+        (
+            p,
+            pprof::ProfilerGuardBuilder::default()
+                .frequency(997)
+                .blocklist(&["libc", "libgcc", "pthread", "vdso"])
+                .build()
+                .expect("profiler"),
+        )
+    });
     let interval = Duration::from_secs_f64(a.interval);
     let begin = Instant::now();
     let watch_cpu0 = rusage().0;
@@ -251,6 +287,7 @@ fn run(
     let mut next = begin + interval;
     let mut rounds: Vec<Round> = Vec::new();
     let mut dom_times = Vec::new();
+    let mut graph_mb = 0.0;
     let mut job: Option<std::thread::JoinHandle<(DomResult, f64)>> = None;
     while a.duration == 0.0 || begin.elapsed().as_secs_f64() < a.duration {
         let now = Instant::now();
@@ -319,7 +356,11 @@ fn run(
         let (cpu, rss) = rusage();
         rec.watcher_cpu_s = cpu - start_cpu;
         rec.watcher_maxrss_mb = rss as f64 / 1048576.0;
-        rec.graph_mb = g.heap_bytes() as f64 / 1048576.0;
+        // Walks every node: only now and then (it was most of the CPU).
+        if g.round % 256 == 1 {
+            graph_mb = g.heap_bytes() as f64 / 1048576.0;
+        }
+        rec.graph_mb = graph_mb;
         let (mf, tc) = target_stat(a.pid);
         rec.target_minflt = mf - minflt;
         rec.target_cpu_ticks = tc - tcpu;
@@ -360,6 +401,20 @@ fn run(
             rec.ms.round_ms
         );
         rounds.push(rec);
+    }
+    #[cfg(feature = "profile")]
+    if let Some((path, guard)) = prof {
+        crate::profile::write(&path, &guard)?;
+    }
+    if let Some(h) = &g.slice_types {
+        let mut v: Vec<_> = h.iter().collect();
+        v.sort_by_key(|(_, &n)| std::cmp::Reverse(n));
+        for (t, n) in v.into_iter().take(12) {
+            eprintln!(
+                "slice-changed {n:>9}  {}",
+                g.type_names.get(t).map(|s| s.as_str()).unwrap_or("?")
+            );
+        }
     }
     let watch_wall = begin.elapsed().as_secs_f64();
     let watch_cpu = rusage().0 - watch_cpu0;

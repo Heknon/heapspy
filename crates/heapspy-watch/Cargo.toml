@@ -20,3 +20,9 @@ heapspy-alloc.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc.workspace = true
+# Sampling profiler (SIGPROF, no perf_event permissions needed), only with
+# `--features profile`.
+pprof = { version = "0.14", optional = true, default-features = false, features = ["flamegraph"] }
+
+[features]
+profile = ["dep:pprof"]
