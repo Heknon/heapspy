@@ -48,4 +48,5 @@ jobs:
         run: sudo env PATH=/tmp/v/bin:$PATH PY=/tmp/v/bin/python SECS=15 ROUNDS=3 bash examples/pmu-poc/bench_profilers.sh
       - name: Did Pyroscope receive profiles?
         if: always()
-        run: curl -s -X POST localhost:4040/querier.v1.QuerierService/LabelValues -H 'content-type: application/json' -d '{"name":"service_name"}' || true
+        run: |
+          curl -s -X POST localhost:4040/querier.v1.QuerierService/LabelValues -H 'content-type: application/json' -d '{"name":"service_name"}' || true
