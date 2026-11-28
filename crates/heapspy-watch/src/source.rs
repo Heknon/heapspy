@@ -93,10 +93,17 @@ impl Tracer {
     /// Read whole pages into the cache in a few system calls (the live
     /// source batches up to 1024 ranges per `process_vm_readv`), so the
     /// reads that follow are served from memory.
-    pub fn prefetch(&self, pages: &[u64]) {
-        let mut map: crate::graph::FastMap<u64, Box<[u8]>> = Default::default();
-        let want: Vec<u64> = pages.iter().map(|p| p * PAGE).collect();
-        for chunk in want.chunks(4096) {
+    pub fn prefetch(&self, pages: &[u64], threads: usize) {
+        let want: Vec<u64> = pages
+            .iter()
+            .take(SHARED_MAX_PAGES)
+            .map(|p| p * PAGE)
+            .collect();
+        // Batches of 4096 pages, spread over the threads: each batch is one
+        // process_vm_readv per 1024 pages, and the copies run in parallel
+        // in the kernel.
+        let batches: Vec<&[u64]> = want.chunks(4096).collect();
+        let fetched = crate::par::map_n(threads, &batches, |chunk| {
             let mut buf = vec![0u8; chunk.len() * PAGE as usize];
             let t = Instant::now();
             let ok = self.inner.read_many(chunk, PAGE as usize, &mut buf);
@@ -105,15 +112,17 @@ impl Tracer {
             self.calls
                 .fetch_add(chunk.len().div_ceil(1024) as u64, Ordering::Relaxed);
             self.bytes.fetch_add(buf.len() as u64, Ordering::Relaxed);
-            for ((&a, data), ok) in chunk.iter().zip(buf.chunks_exact(PAGE as usize)).zip(ok) {
-                if map.len() >= SHARED_MAX_PAGES {
-                    break;
-                }
-                if ok {
-                    map.insert(a, data.to_vec().into_boxed_slice());
-                }
-            }
-        }
+            chunk
+                .iter()
+                .zip(buf.chunks_exact(PAGE as usize))
+                .zip(ok)
+                .filter(|(_, ok)| *ok)
+                .map(|((&a, data), _)| (a, Box::<[u8]>::from(data)))
+                .collect::<Vec<_>>()
+        });
+        let mut map: crate::graph::FastMap<u64, Box<[u8]>> = Default::default();
+        map.reserve(want.len());
+        map.extend(fetched.into_iter().flatten());
         // Published for every thread until the next invalidate.
         *self.shared.lock().unwrap() = Arc::new(map);
         self.shared_ver.fetch_add(1, Ordering::Release);

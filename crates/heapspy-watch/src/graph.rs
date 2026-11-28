@@ -625,9 +625,9 @@ impl Graph {
             wave = next;
         }
         let t0 = std::time::Instant::now();
-        for (slot, edges) in parsed {
-            g.set_edges(slot, &edges, &mut PatchStats::default());
-        }
+        let threads = pool.map_or(1, |p| p.workers);
+        g.set_edges_many(&parsed, threads, &mut PatchStats::default());
+        drop(parsed);
         g.set_roots(roots);
         g.refresh_type_names(sess);
         sess.end_round();
@@ -651,34 +651,32 @@ impl Graph {
         id
     }
 
-    /// Point `slot` at `targets` (addresses; unknown ones are dropped),
-    /// keeping in-degrees right. Returns whether the edge list changed.
-    fn set_edges(&mut self, slot: u32, targets: &[u64], st: &mut PatchStats) -> bool {
+    /// Point `slot` at `targets`, read-only half: resolve the addresses to
+    /// slots (unknown ones are dropped). Safe to run for many slots in parallel, as long as each slot
+    /// is planned once and nothing is added or freed in between.
+    fn plan_edges(&self, slot: u32, targets: &[u64]) -> EdgePlan {
+        let n = &self.nodes[slot as usize];
         // Same targets as last time (by hash): nothing to touch.
-        let w: Vec<u64> = targets.to_vec();
-        let sig = (hash_words(&w) as u32).max(1);
+        let sig = (hash_words(targets) as u32).max(1);
         // Same addresses are not always the same objects: one may have died
         // and a new one taken its block. Only skip if the old targets are
         // all still alive (a liveness read each, no hash lookups).
         if !off("EDGESIG")
-            && self.nodes[slot as usize].edge_sig == sig
-            && self.nodes[slot as usize]
-                .edges
-                .iter()
-                .all(|&o| self.nodes[o as usize].live)
+            && n.edge_sig == sig
+            && n.edges.iter().all(|&o| self.nodes[o as usize].live)
         {
-            return false;
+            return EdgePlan::Same;
         }
         // Target by target: keep the old slot when it is still the same
         // object (checked through the slab, no hash lookup); look up only
         // the targets that moved. Unknown targets are dropped.
-        let old = std::mem::take(&mut self.nodes[slot as usize].edges);
+        let old = &n.edges;
         let mut new: Vec<u32> = Vec::with_capacity(targets.len());
         let mut same = old.len() == targets.len();
         for (i, &t) in targets.iter().enumerate() {
             let keep = old.get(i).copied().filter(|&o| {
-                let n = &self.nodes[o as usize];
-                n.live && n.addr == t
+                let m = &self.nodes[o as usize];
+                m.live && m.addr == t
             });
             match keep {
                 Some(o) => new.push(o),
@@ -692,11 +690,26 @@ impl Graph {
         }
         // Remember the targets only if all of them are in the graph: an
         // unresolved one must be looked up again next time.
-        self.nodes[slot as usize].edge_sig = if new.len() == targets.len() { sig } else { 0 };
+        let sig = if new.len() == targets.len() { sig } else { 0 };
         if same {
-            self.nodes[slot as usize].edges = old;
-            return false;
+            EdgePlan::Resign(sig)
+        } else {
+            EdgePlan::New(sig, new)
         }
+    }
+
+    /// The writing half of [`Graph::set_edges_many`].
+    fn apply_edges(&mut self, slot: u32, plan: EdgePlan, st: &mut PatchStats) -> bool {
+        let (sig, new) = match plan {
+            EdgePlan::Same => return false,
+            EdgePlan::Resign(sig) => {
+                self.nodes[slot as usize].edge_sig = sig;
+                return false;
+            }
+            EdgePlan::New(sig, new) => (sig, new),
+        };
+        self.nodes[slot as usize].edge_sig = sig;
+        let old = std::mem::take(&mut self.nodes[slot as usize].edges);
         // In-degrees: a multiset difference of old and new.
         let mut a = old.to_vec();
         let mut b = new.clone();
@@ -724,6 +737,30 @@ impl Graph {
         }
         self.nodes[slot as usize].edges = new.into_boxed_slice();
         changed
+    }
+
+    /// [`Graph::set_edges_many`] for many slots (each at most once), planned in
+    /// parallel. Returns which edge lists changed, in order.
+    fn set_edges_many(
+        &mut self,
+        work: &[(u32, Vec<u64>)],
+        threads: usize,
+        st: &mut PatchStats,
+    ) -> Vec<bool> {
+        let plans = {
+            let g = &*self;
+            crate::par::map(threads, work, |(s, t)| {
+                if g.nodes[*s as usize].live {
+                    Some(g.plan_edges(*s, t))
+                } else {
+                    None
+                }
+            })
+        };
+        work.iter()
+            .zip(plans)
+            .map(|(&(s, _), p)| p.is_some_and(|p| self.apply_edges(s, p, st)))
+            .collect()
     }
 
     fn set_roots(&mut self, roots: Vec<(u64, RootKind, String)>) {
@@ -805,117 +842,105 @@ impl Graph {
         given: &FastMap<u64, Vec<u64>>,
         st: &mut PatchStats,
         changed: &mut FastSet<u64>,
+        threads: usize,
     ) -> Vec<u32> {
-        let mut out = Vec::new();
-        let mut buf = vec![0u8; PAGE as usize];
-        let mut words = vec![0u64; (PAGE / 8) as usize];
         let dbg = std::env::var_os("HEAPSPY_WATCH_DEBUG").is_some();
-        let (mut n_pages, mut n_slots, mut n_located, mut biggest) = (0u64, 0u64, 0u64, 0usize);
-        let (mut t_fp, mut t_read, mut t_slice) = (0f64, 0f64, 0f64);
         let t_all = std::time::Instant::now();
         let fetch: Vec<u64> = dirty
             .iter()
             .copied()
             .filter(|p| !given.contains_key(p))
             .collect();
-        src.prefetch(&fetch);
-        for &p in dirty {
-            let base = p * PAGE;
-            n_pages += 1;
-            let t0 = std::time::Instant::now();
-            // Taken out of the map while the page is processed, put back after.
-            let mut entries: Vec<Fp> = self.footprint.remove(&p).unwrap_or_default();
-            n_slots += entries.len() as u64;
-            biggest = biggest.max(entries.len());
-            t_fp += ms(t0);
-            let t0 = std::time::Instant::now();
-            if let Some(w) = given.get(&p) {
-                words.copy_from_slice(w);
-            } else {
-                if heapspy_reader::MemorySource::read(src, base, &mut buf).is_err() {
-                    self.page_hash.remove(&p);
-                    changed.insert(p);
-                    out.extend(entries.iter().map(|e| e.slot));
-                    if !entries.is_empty() {
-                        self.footprint.insert(p, entries);
-                    }
-                    continue;
-                }
-                for (w, c) in words.iter_mut().zip(buf.chunks_exact(8)) {
-                    *w = u64::from_le_bytes(c.try_into().unwrap());
-                }
-                mask_with(&entries, &mut words);
-                let h = hash_words(&words);
-                if self.page_hash.insert(p, h) == Some(h) {
-                    st.refcount_only_pages += 1;
-                    if !entries.is_empty() {
-                        self.footprint.insert(p, entries);
-                    }
-                    continue;
-                }
-            }
-            changed.insert(p);
-            t_read += ms(t0);
-            let t0 = std::time::Instant::now();
-            // Each entry: did the bytes its object read in this page change?
-            // No node is touched unless they did.
-            let mut readers = 0;
-            let mut dead = false;
-            for e in entries.iter_mut() {
-                let part = |lo: u16, hi: u16| {
-                    let lo = (lo / 8) as usize;
-                    let hi = (hi as usize).div_ceil(8).max(lo + 1).min(words.len());
-                    hash_words(&words[lo..hi])
-                };
-                let mut h = part(e.lo, e.hi);
-                if e.hi2 > e.lo2 {
-                    h = h.rotate_left(13) ^ part(e.lo2, e.hi2);
-                }
-                let h = (h as u32).max(1);
-                let old = std::mem::replace(&mut e.slice, h);
-                if old == h && self.slice_filter {
-                    st.unchanged_on_changed_pages += 1;
-                    continue;
-                }
-                if !self.nodes[e.slot as usize].live {
-                    dead = true;
-                    e.slot = NONE;
-                    continue;
-                }
-                if e.off == NOT_HERE {
-                    readers += 1;
-                } else if old == 0 {
-                    st.cand_first += 1;
-                } else {
-                    st.cand_slice += 1;
-                    if let Some(h) = self.slice_types.as_mut() {
-                        *h.entry(self.nodes[e.slot as usize].type_id.0).or_insert(0) += 1;
-                    }
-                }
-                n_located += (e.off != NOT_HERE) as u64;
-                out.push(e.slot);
-            }
-            if dead {
-                entries.retain(|e| e.slot != NONE);
-            }
-            st.cand_reader += readers;
-            if readers > 0 {
-                st.reader_pages += 1;
-                st.max_readers = st.max_readers.max(readers);
-            }
+        src.prefetch(&fetch, threads);
+        let t_fetch = ms(t_all);
+        // Each page's entries are taken out of the index, examined (in
+        // parallel: a page only reads the graph), and put back.
+        let mut jobs: Vec<(u64, Vec<Fp>)> = dirty
+            .iter()
+            .map(|&p| (p, self.footprint.remove(&p).unwrap_or_default()))
+            .collect();
+        let n_slots: u64 = jobs.iter().map(|j| j.1.len() as u64).sum();
+        let biggest = jobs.iter().map(|j| j.1.len()).max().unwrap_or(0);
+        let t0 = std::time::Instant::now();
+        let ctx = PageCtx {
+            src,
+            given,
+            page_hash: &self.page_hash,
+            nodes: &self.nodes,
+            slice_filter: self.slice_filter,
+            types: self.slice_types.is_some(),
+        };
+        let outs = crate::par::map_mut(threads, &mut jobs, |(p, entries)| ctx.page(*p, entries));
+        let t_pages = ms(t0);
+        let mut out = Vec::new();
+        let mut n_located = 0u64;
+        for ((p, entries), o) in jobs.into_iter().zip(outs) {
             if !entries.is_empty() {
                 self.footprint.insert(p, entries);
             }
-            t_slice += ms(t0);
+            match o.hash {
+                Some(h) => {
+                    self.page_hash.insert(p, h);
+                }
+                None if o.read_failed => {
+                    self.page_hash.remove(&p);
+                }
+                None => {}
+            }
+            if !o.changed {
+                st.refcount_only_pages += 1;
+                continue;
+            }
+            changed.insert(p);
+            st.unchanged_on_changed_pages += o.unchanged;
+            st.cand_first += o.first;
+            st.cand_slice += o.slice;
+            st.cand_reader += o.readers;
+            if o.readers > 0 {
+                st.reader_pages += 1;
+                st.max_readers = st.max_readers.max(o.readers);
+            }
+            n_located += o.located;
+            if let Some(h) = self.slice_types.as_mut() {
+                for t in &o.slice_types {
+                    *h.entry(*t).or_insert(0) += 1;
+                }
+            }
+            out.extend(o.cands);
         }
         if dbg {
             eprintln!(
-                "filter: {n_pages} pages, {n_slots} footprint slots (largest {biggest}), {n_located} located; \
-                 footprint {t_fp:.1} ms, read+mask {t_read:.1} ms, slices {t_slice:.1} ms, all {:.1} ms",
+                "filter: {} pages, {n_slots} footprint slots (largest {biggest}), {n_located} located; \
+                 prefetch {t_fetch:.1} ms, pages {t_pages:.1} ms on {threads} threads, all {:.1} ms",
+                dirty.len(),
                 ms(t_all)
             );
         }
         out
+    }
+
+    /// The header checks of a candidate before it is re-read: freed, an
+    /// immutable leaf, a list, or an object for the walker (with its GC
+    /// state now). Only reads.
+    fn check(&self, src: &Tracer, s: u32) -> Check {
+        let n = &self.nodes[s as usize];
+        if !still_live(src, n.addr, n.type_addr) {
+            return Check::Freed;
+        }
+        // Immutable leaves (int, float): a live header of the same type
+        // is all the graph needs; a counter replaced in place by a new
+        // int at the same address is still "an int here, no edges".
+        if let Some(kind) = self.leaf_kind(s).filter(|_| !off("LEAF")) {
+            return Check::Leaf(self.leaf_size(src, n.addr, kind));
+        }
+        // The node knows its type is GC-aware (still_live checked the
+        // type is unchanged): only "tracked now?" needs reading.
+        let tracked = n.gc && src.read_ptr(n.addr - 16).is_ok_and(|x| x != 0);
+        if self.type_name(n.type_id) == "list" {
+            Check::List(tracked)
+        } else {
+            Check::Parse(tracked)
+        }
     }
 
     /// 1 for int, 2 for float (when the int layout is known), else None.
@@ -1099,6 +1124,7 @@ impl Graph {
     ) -> PatchStats {
         self.round += 1;
         let round = self.round;
+        let threads = pool.map_or(1, |p| p.workers);
         let mut st = PatchStats::default();
         let mut changed_pages: FastSet<u64> = FastSet::default();
         // 1. Candidates: the objects whose part of a changed page changed
@@ -1114,7 +1140,14 @@ impl Graph {
         let mut tm = PhaseMs::default();
         let t = std::time::Instant::now();
         if self.mask {
-            let c = self.filter_dirty(src, dirty_pages, given, &mut st, &mut changed_pages);
+            let c = self.filter_dirty(
+                src,
+                dirty_pages,
+                given,
+                &mut st,
+                &mut changed_pages,
+                threads,
+            );
             for s in c {
                 push(self, s, &mut cands);
             }
@@ -1149,49 +1182,48 @@ impl Graph {
         tm.filter += ms(t);
         let t = std::time::Instant::now();
         let mut jobs: Vec<(u32, bool)> = Vec::new();
-        for s in cands {
-            let (addr, type_addr, size) = {
-                let n = &self.nodes[s as usize];
-                (n.addr, n.type_addr, n.size)
-            };
-            if !still_live(src, addr, type_addr) {
-                st.freed += 1;
-                st.freed_bytes += size;
-                act.freed.push((s, size));
-                self.remove(s);
-                continue;
-            }
-            // Immutable leaves (int, float): a live header of the same type
-            // is all the graph needs; a counter replaced in place by a new
-            // int at the same address is still "an int here, no edges".
-            if let Some(kind) = self.leaf_kind(s).filter(|_| !off("LEAF")) {
-                if let Some(sz) = self.leaf_size(src, addr, kind) {
-                    self.nodes[s as usize].size = sz;
-                }
-                st.leaf_checks += 1;
-                continue;
-            }
-            // The node knows its type is GC-aware (still_live checked the
-            // type is unchanged): only "tracked now?" needs reading.
-            let gc = self.nodes[s as usize].gc;
-            let tracked = gc && src.read_ptr(addr - 16).is_ok_and(|n| n != 0);
-            if self.type_name(self.nodes[s as usize].type_id) == "list" {
-                if let Some(d) = self.list_delta(src, s) {
-                    st.lists_incremental += 1;
-                    st.list_slots_read += d.changes.len() as u64;
-                    st.reparsed += 1;
-                    act.reparsed.push(s);
-                    self.nodes[s as usize].tracked = tracked;
-                    for &(_, t) in &d.changes {
-                        if t != 0 && !self.map.contains_key(&t) && seen.insert(t) {
-                            queue.push((t, s));
-                        }
-                    }
-                    list_deltas.push(d);
+        // Header checks only read: done in parallel, applied here in order.
+        let checks = {
+            let g = &*self;
+            crate::par::map(threads, &cands, |&s| g.check(src, s))
+        };
+        for (s, c) in cands.into_iter().zip(checks) {
+            let tracked = match c {
+                Check::Freed => {
+                    let size = self.nodes[s as usize].size;
+                    st.freed += 1;
+                    st.freed_bytes += size;
+                    act.freed.push((s, size));
+                    self.remove(s);
                     continue;
                 }
-                self.lists.remove(&s);
-            }
+                Check::Leaf(sz) => {
+                    if let Some(sz) = sz {
+                        self.nodes[s as usize].size = sz;
+                    }
+                    st.leaf_checks += 1;
+                    continue;
+                }
+                Check::Parse(tracked) => tracked,
+                Check::List(tracked) => {
+                    if let Some(d) = self.list_delta(src, s) {
+                        st.lists_incremental += 1;
+                        st.list_slots_read += d.changes.len() as u64;
+                        st.reparsed += 1;
+                        act.reparsed.push(s);
+                        self.nodes[s as usize].tracked = tracked;
+                        for &(_, t) in &d.changes {
+                            if t != 0 && !self.map.contains_key(&t) && seen.insert(t) {
+                                queue.push((t, s));
+                            }
+                        }
+                        list_deltas.push(d);
+                        continue;
+                    }
+                    self.lists.remove(&s);
+                    tracked
+                }
+            };
             jobs.push((s, tracked));
         }
         tm.live += ms(t);
@@ -1364,9 +1396,8 @@ impl Graph {
         tm.new_objects += ms(t);
         let t = std::time::Instant::now();
         // 5. Patch edges, then roots, then drop what nothing reaches.
-        for (s, edges) in added {
-            self.set_edges(s, &edges, &mut st);
-        }
+        self.set_edges_many(&added, threads, &mut st);
+        drop(added);
         for d in list_deltas {
             let s = d.slot;
             if self.nodes[s as usize].live && self.apply_list(d, &mut st) {
@@ -1377,8 +1408,9 @@ impl Graph {
                 h.changes += 1;
             }
         }
-        for (s, edges) in reparsed {
-            if self.nodes[s as usize].live && self.set_edges(s, &edges, &mut st) {
+        let changed = self.set_edges_many(&reparsed, threads, &mut st);
+        for (&(s, _), c) in reparsed.iter().zip(changed) {
+            if c {
                 st.changed += 1;
                 act.changed.push(s);
                 let h = self.history.entry(s).or_default();
@@ -1607,6 +1639,125 @@ impl Graph {
 /// Mask, in a page's words, the reference count of every object located
 /// in it and the GC links in front of every GC object (keeping only
 /// "tracked or not"), from the page's footprint entries.
+/// What [`Graph::plan_edges`] decided.
+enum EdgePlan {
+    /// Same targets as last time: nothing to do.
+    Same,
+    /// Same slots, maybe a new signature.
+    Resign(u32),
+    /// New edge slots and signature.
+    New(u32, Vec<u32>),
+}
+
+/// What a candidate's header check found (see [`Graph::check`]).
+enum Check {
+    Freed,
+    /// An int or float; its size when it can be computed.
+    Leaf(Option<u64>),
+    List(bool),
+    Parse(bool),
+}
+
+/// What [`Graph::filter_dirty`] reads while pages are examined in
+/// parallel.
+struct PageCtx<'a> {
+    src: &'a Tracer,
+    given: &'a FastMap<u64, Vec<u64>>,
+    page_hash: &'a FastMap<u64, u64>,
+    nodes: &'a [Node],
+    slice_filter: bool,
+    types: bool,
+}
+
+/// One page's verdict.
+#[derive(Default)]
+struct PageOut {
+    /// The masked content changed (or could not be read).
+    changed: bool,
+    read_failed: bool,
+    /// New masked hash to store.
+    hash: Option<u64>,
+    cands: Vec<u32>,
+    unchanged: u64,
+    first: u64,
+    slice: u64,
+    readers: u64,
+    located: u64,
+    slice_types: Vec<u32>,
+}
+
+impl PageCtx<'_> {
+    /// Did page `p` change, and which of its `entries` must be re-read?
+    /// Updates each entry's slice hash; drops entries of dead objects.
+    fn page(&self, p: u64, entries: &mut Vec<Fp>) -> PageOut {
+        let mut o = PageOut::default();
+        let mut words = [0u64; (PAGE / 8) as usize];
+        if let Some(w) = self.given.get(&p) {
+            words.copy_from_slice(w);
+        } else {
+            let mut buf = [0u8; PAGE as usize];
+            if MemorySource::read(self.src, p * PAGE, &mut buf).is_err() {
+                o.changed = true;
+                o.read_failed = true;
+                o.cands = entries.iter().map(|e| e.slot).collect();
+                return o;
+            }
+            for (w, c) in words.iter_mut().zip(buf.chunks_exact(8)) {
+                *w = u64::from_le_bytes(c.try_into().unwrap());
+            }
+            mask_with(entries, &mut words);
+            let h = hash_words(&words);
+            o.hash = Some(h);
+            if self.page_hash.get(&p) == Some(&h) {
+                return o;
+            }
+        }
+        o.changed = true;
+        // Each entry: did the bytes its object read in this page change?
+        // No node is touched unless they did.
+        let mut dead = false;
+        for e in entries.iter_mut() {
+            let part = |lo: u16, hi: u16| {
+                let lo = (lo / 8) as usize;
+                let hi = (hi as usize).div_ceil(8).max(lo + 1).min(words.len());
+                hash_words(&words[lo..hi])
+            };
+            let mut h = part(e.lo, e.hi);
+            if e.hi2 > e.lo2 {
+                h = h.rotate_left(13) ^ part(e.lo2, e.hi2);
+            }
+            let h = (h as u32).max(1);
+            let old = std::mem::replace(&mut e.slice, h);
+            if old == h && self.slice_filter {
+                o.unchanged += 1;
+                continue;
+            }
+            let n = &self.nodes[e.slot as usize];
+            if !n.live {
+                dead = true;
+                e.slot = NONE;
+                continue;
+            }
+            if e.off == NOT_HERE {
+                o.readers += 1;
+            } else if old == 0 {
+                o.first += 1;
+            } else {
+                o.slice += 1;
+                if self.types {
+                    o.slice_types.push(n.type_id.0);
+                }
+            }
+            o.located += (e.off != NOT_HERE) as u64;
+            o.cands.push(e.slot);
+        }
+        if dead {
+            entries.retain(|e| e.slot != NONE);
+        }
+        o
+    }
+}
+
 fn mask_with(entries: &[Fp], words: &mut [u64]) {
     for e in entries {
         if e.off == NOT_HERE {

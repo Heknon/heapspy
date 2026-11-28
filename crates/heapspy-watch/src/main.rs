@@ -13,6 +13,8 @@ mod dom;
 #[cfg(target_os = "linux")]
 mod graph;
 #[cfg(target_os = "linux")]
+mod par;
+#[cfg(target_os = "linux")]
 mod pool;
 #[cfg(all(target_os = "linux", feature = "profile"))]
 mod profile;
