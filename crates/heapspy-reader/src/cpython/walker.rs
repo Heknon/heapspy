@@ -2725,6 +2725,24 @@ impl Walker<'_> {
         Ok(self.type_info(t)?.id)
     }
 
+    /// See [`super::Session::leaf_token`].
+    pub(super) fn leaf_token(&mut self, addr: u64, t: u64) -> Option<u64> {
+        let ti = self.type_info(t).ok()?;
+        if ti.heap {
+            return None;
+        }
+        match ti.kind {
+            Kind::Str => {
+                let len = self.i64(addr + self.o.str_length).ok()?;
+                let state = self.src.read_u32(addr + self.o.str_state).ok()?;
+                // Compact ASCII: no lazily filled UTF-8 copy to grow it.
+                (state & 0x60 == 0x60).then(|| super::leaf_token_str(len as u64, state))
+            }
+            Kind::Bytes => Some(super::leaf_token_bytes(self.i64(addr + 16).ok()? as u64)),
+            _ => None,
+        }
+    }
+
     pub(super) fn is_gc_type(&mut self, t: u64) -> Result<bool> {
         Ok(self.type_info(t)?.has_gc())
     }

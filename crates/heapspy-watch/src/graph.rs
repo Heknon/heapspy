@@ -59,6 +59,10 @@ pub struct Node {
     /// Its type is GC-aware (a container), tracked or not.
     pub gc: bool,
     pub live: bool,
+    /// An unwatched immutable leaf found by the walker: 3 for a small
+    /// compact-ASCII `str`, 4 for a small `bytes` (0: not one). `fp_sig`
+    /// then holds its [`leaf_tok`]. See [`Graph::is_leaf`].
+    pub leafy: u8,
     /// Last round this node was queued for a re-read.
     pub stamp: u32,
     /// Hash of the reads its last parse made: the page index is only
@@ -215,6 +219,8 @@ pub struct Graph {
     leaf_types: FastMap<u64, (TypeId, u8)>,
     /// `(long_tag, long_digits)` offsets of `PyLongObject`, when known.
     pub long_offsets: Option<(u64, u64)>,
+    /// `(length, state)` offsets of `PyASCIIObject`, when known.
+    pub str_offsets: Option<(u64, u64)>,
     /// HEAPSPY_WATCH_DEBUG is set.
     pub debug: bool,
     /// Consecutive torn parses of an object (see the re-read loop).
@@ -375,6 +381,27 @@ pub struct Footprint {
     pub ranges: Vec<Range>,
     /// See [`Node::ewords`].
     pub ewords: Option<Box<[u64]>>,
+    /// The object's `Session::leaf_token` when it is an immutable leaf
+    /// small enough not to be watched (0: it is watched; no ranges then).
+    pub leaf: u64,
+}
+
+/// Objects larger than this are always watched: below it, a block reused
+/// at the same address holds an object of nearly the same size.
+const LEAF_MAX_SIZE: u64 = 512;
+
+/// The token of `p` at `addr` if it may go unwatched (see
+/// [`Graph::is_leaf`]), else 0.
+pub fn leaf_token(sess: &mut Session<'_, '_>, addr: u64, type_addr: u64, p: &ParsedObject) -> u64 {
+    if !p.edges.is_empty() || p.shallow_size > LEAF_MAX_SIZE || off("LEAF") || off("STR") {
+        return 0;
+    }
+    sess.leaf_token(addr, type_addr).unwrap_or(0)
+}
+
+/// A token folded to the 32 bits a node keeps (never 0).
+fn leaf_tok(token: u64) -> u32 {
+    ((token ^ (token >> 32)) as u32).max(1)
 }
 
 /// Objects with more edges than this always take the walker: their edge
@@ -445,7 +472,14 @@ pub fn footprint_of(
     log: &[(u64, u32)],
     targets: &[u64],
     exact: bool,
+    leaf: u64,
 ) -> Footprint {
+    if leaf != 0 {
+        return Footprint {
+            leaf,
+            ..Footprint::default()
+        };
+    }
     let mut ranges = Vec::new();
     footprint_ranges(addr, log, targets, &mut ranges);
     let ewords = (exact && targets.len() <= FAST_MAX_EDGES && !off("FAST"))
@@ -455,6 +489,7 @@ pub fn footprint_of(
         sig: log_sig(log),
         ranges,
         ewords,
+        leaf: 0,
     }
 }
 
@@ -524,6 +559,7 @@ impl Graph {
             tracked,
             gc,
             live: true,
+            leafy: 0,
             stamp: 0,
             fp_sig: 0,
             edge_sig: 0,
@@ -575,6 +611,12 @@ impl Graph {
     fn record_fp(&mut self, slot: u32, fp: &mut Footprint) {
         // Immutable leaves are not watched: see [`Graph::probe`].
         if self.is_leaf(slot) {
+            return;
+        }
+        if fp.leaf != 0 {
+            let n = &mut self.nodes[slot as usize];
+            n.leafy = if fp.leaf & 0xff == 1 { 4 } else { 3 };
+            n.fp_sig = leaf_tok(fp.leaf);
             return;
         }
         self.nodes[slot as usize].ewords = fp.ewords.take();
@@ -662,6 +704,7 @@ impl Graph {
                                 addr: a,
                                 tracked: Some(t),
                                 check: false,
+                                leaf_ok: true,
                             })
                             .collect();
                         pool.run(&items)
@@ -676,7 +719,10 @@ impl Graph {
                             let parsed = r.ok().flatten();
                             let fp = parsed
                                 .as_ref()
-                                .map(|p| footprint_of(src, a, &log, &p.edges, p.exact))
+                                .map(|p| {
+                                    let leaf = leaf_token(sess, a, type_addr, p);
+                                    footprint_of(src, a, &log, &p.edges, p.exact, leaf)
+                                })
                                 .unwrap_or_default();
                             Done {
                                 addr: a,
@@ -1052,7 +1098,8 @@ impl Graph {
         out
     }
 
-    /// Whether `slot` is an immutable leaf (int, float). Leaves have no
+    /// Whether `slot` is an immutable leaf: an int or float, or a small
+    /// exact `str` (compact ASCII) or `bytes` (`Node::leafy`). Leaves have no
     /// entry in the page index: they have no edges, never change, and are
     /// only in the graph while something points at them, so the re-read
     /// of whatever pointed at one is what notices it going (its in-degree
@@ -1060,10 +1107,8 @@ impl Graph {
     /// another object, which [`Graph::probe`] checks whenever a pointer
     /// newly lands on a known leaf.
     fn is_leaf(&self, slot: u32) -> bool {
-        !off("LEAF")
-            && self
-                .leaf_types
-                .contains_key(&self.nodes[slot as usize].type_addr)
+        let n = &self.nodes[slot as usize];
+        n.leafy != 0 || (!off("LEAF") && self.leaf_types.contains_key(&n.type_addr))
     }
 
     /// What the graph knows about edge target `t` (read-only): unknown, a
@@ -1073,6 +1118,27 @@ impl Graph {
             return Probe::New;
         };
         let n = &self.nodes[x as usize];
+        if n.leafy != 0 {
+            // Same type, and the same length and kind as when it was parsed?
+            if !still_live(src, t, n.type_addr) {
+                return Probe::Stale(x);
+            }
+            let token = match (n.leafy, self.str_offsets) {
+                (3, Some((len, state))) => src.read_u64(t + len).ok().and_then(|l| {
+                    let st = src.read_u32(t + state).ok()?;
+                    Some(heapspy_reader::cpython::leaf_token_str(l, st))
+                }),
+                (4, _) => src
+                    .read_u64(t + 16)
+                    .ok()
+                    .map(heapspy_reader::cpython::leaf_token_bytes),
+                _ => return Probe::Known,
+            };
+            return match token {
+                Some(tk) if leaf_tok(tk) == n.fp_sig => Probe::Known,
+                _ => Probe::Stale(x),
+            };
+        }
         let Some(&(_, kind)) = self.leaf_types.get(&n.type_addr).filter(|_| !off("LEAF")) else {
             return Probe::Known;
         };
@@ -1478,6 +1544,7 @@ impl Graph {
                             addr: self.nodes[s as usize].addr,
                             tracked: Some(tr),
                             check: false,
+                            leaf_ok: false,
                         })
                         .collect();
                     st.parallel_parses += items.len() as u64;
@@ -1509,7 +1576,7 @@ impl Graph {
                         let p = r.ok().flatten();
                         let fp = p
                             .as_ref()
-                            .map(|p| footprint_of(src, addr, &log, &p.edges, p.exact))
+                            .map(|p| footprint_of(src, addr, &log, &p.edges, p.exact, 0))
                             .unwrap_or_default();
                         (p, fp)
                     })
@@ -1607,6 +1674,7 @@ impl Graph {
                                 addr: a,
                                 tracked: None,
                                 check: true,
+                                leaf_ok: true,
                             })
                             .collect();
                         st.parallel_parses += items.len() as u64;
@@ -1739,7 +1807,10 @@ impl Graph {
         });
         let fp = parsed
             .as_ref()
-            .map(|p| footprint_of(src, a, &log, &p.edges, p.exact))
+            .map(|p| {
+                let leaf = leaf_token(sess, a, type_addr, p);
+                footprint_of(src, a, &log, &p.edges, p.exact, leaf)
+            })
             .unwrap_or_default();
         Done {
             addr: a,

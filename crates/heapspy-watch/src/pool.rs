@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use heapspy_reader::cpython::{self, ParsedObject, RuntimeLocation, Session};
 use heapspy_reader::{DumpOptions, MemorySourceExt};
 
-use crate::graph::{footprint_of, still_live, Footprint};
+use crate::graph::{footprint_of, leaf_token, still_live, Footprint};
 use crate::source::Tracer;
 
 /// One object to parse.
@@ -25,6 +25,9 @@ pub struct Item {
     /// Apply the checks a dump applies to an address found through an edge,
     /// and require a live header and a sane type name.
     pub check: bool,
+    /// The object may go unwatched if it is an immutable leaf (not for one
+    /// the graph already watches).
+    pub leaf_ok: bool,
 }
 
 /// What a worker found.
@@ -168,7 +171,12 @@ fn work(
             }
             type_name = names.get(&p.type_id.0).cloned().unwrap_or_default();
         }
-        fp = footprint_of(src, a, &log, &p.edges, p.exact);
+        let leaf = if it.leaf_ok {
+            leaf_token(sess, a, type_addr, p)
+        } else {
+            0
+        };
+        fp = footprint_of(src, a, &log, &p.edges, p.exact, leaf);
         if it.check && !still_live(src, a, type_addr) {
             parsed = None;
         }

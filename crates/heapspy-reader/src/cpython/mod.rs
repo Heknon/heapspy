@@ -213,6 +213,17 @@ fn check_supported(rt: &RuntimeLocation) -> Result<()> {
     Ok(())
 }
 
+/// [`Session::leaf_token`] of a `str` from its length and state word: the
+/// kind, compact and ASCII bits (not the interned bits, which change).
+pub fn leaf_token_str(len: u64, state: u32) -> u64 {
+    (len << 8) | (state & 0x7c) as u64
+}
+
+/// [`Session::leaf_token`] of a `bytes` from its length.
+pub fn leaf_token_bytes(len: u64) -> u64 {
+    (len << 8) | 1
+}
+
 /// The offsets to use for `rt` in `src`: the shipped table, overridden by the
 /// target's `_Py_DebugOffsets` on 3.13+.
 pub fn offsets_for(src: &dyn MemorySource, rt: &RuntimeLocation) -> Result<Offsets> {
@@ -391,6 +402,15 @@ impl Session<'_, '_> {
     /// this maps another session's results by type address.
     pub fn type_id(&mut self, type_addr: u64) -> Result<TypeId> {
         self.w.type_id_of(type_addr)
+    }
+
+    /// For an object that can never change once built and has no edges
+    /// (an exact compact-ASCII `str`, an exact `bytes`): a token of what
+    /// fixes its size, so a tool that stops watching such an object can
+    /// tell later whether the same address still holds the same one (see
+    /// [`leaf_token_str`], [`leaf_token_bytes`]). `None` for anything else.
+    pub fn leaf_token(&mut self, addr: u64, type_addr: u64) -> Option<u64> {
+        self.w.leaf_token(addr, type_addr)
     }
 
     /// Whether objects of the type at `type_addr` are GC-aware.
