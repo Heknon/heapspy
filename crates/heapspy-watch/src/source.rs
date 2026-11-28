@@ -16,8 +16,8 @@ use heapspy_reader::{
 pub const PAGE: u64 = 4096;
 /// Largest single read sent to the target.
 pub const MAX_READ: usize = 256 << 20;
-/// Pages kept before a cache is cleared (128 MiB per thread).
-const MAX_PAGES: usize = 32768;
+/// Pages kept before a cache is cleared (32 MiB per thread).
+const MAX_PAGES: usize = 8192;
 /// Pages kept from one bulk fetch for all threads (4 GiB): every written
 /// page of a round. Above the earlier 512 MiB cap, a hot 1 GiB heap (207k
 /// written pages) left a third of them to per-thread caches that read

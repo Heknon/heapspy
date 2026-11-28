@@ -626,6 +626,11 @@ impl Graph {
         // Slots are never reused: a referrer not re-read yet may still hold
         // an edge to a freed slot, and reuse would point it at a stranger
         // and corrupt that one's in-degree. Churn is small next to the heap.
+        // Grown by an eighth, not doubled: the array is over a gigabyte
+        // on a large heap.
+        if self.nodes.len() == self.nodes.capacity() {
+            self.nodes.reserve_exact(self.nodes.len() / 8 + 4096);
+        }
         self.nodes.push(n);
         let slot = (self.nodes.len() - 1) as u32;
         self.map.insert(p.addr, slot);
@@ -842,7 +847,10 @@ impl Graph {
         }
         let t0 = std::time::Instant::now();
         let threads = pool.map_or(1, |p| p.workers);
-        g.set_edges_many(&parsed, threads, &mut PatchStats::default());
+        // In chunks: the plans of 13.6M objects at once were gigabytes.
+        for part in parsed.chunks(CHUNK) {
+            g.set_edges_many(part, threads, &mut PatchStats::default());
+        }
         drop(parsed);
         g.set_roots(roots);
         g.refresh_type_names(sess);
@@ -858,6 +866,19 @@ impl Graph {
     /// After the full walk (type names and layouts are known by then): find the leaf
     /// types and take every leaf out of the page index (see
     /// [`Graph::is_leaf`]).
+    /// Give back what the full walk over-allocated (vectors grow by
+    /// doubling: a quarter of the node array and half of the page index
+    /// were spare capacity).
+    pub fn compact(&mut self) {
+        self.nodes.shrink_to_fit();
+        for v in self.footprint.values_mut() {
+            v.shrink_to_fit();
+        }
+        self.footprint.shrink_to_fit();
+        self.page_hash.shrink_to_fit();
+        self.type_ids.shrink_to_fit();
+    }
+
     pub fn unwatch_leaves(&mut self) {
         if off("LEAF") {
             return;
@@ -2424,6 +2445,45 @@ impl Graph {
     }
 
     /// Approximate memory the graph itself holds, in bytes.
+    /// Where the graph's memory is, in MiB (heap blocks are counted with
+    /// 16 bytes of allocator overhead each).
+    pub fn memory(&self) -> serde_json::Value {
+        let mb = |b: usize| (b as f64 / 1048576.0 * 10.0).round() / 10.0;
+        let blk = |n: usize| if n == 0 { 0 } else { n + 16 };
+        let nodes = self.nodes.capacity() * std::mem::size_of::<Node>();
+        let edges: usize = self.nodes.iter().map(|n| blk(n.edges.len() * 4)).sum();
+        let ewords: usize = self
+            .nodes
+            .iter()
+            .map(|n| n.ewords.as_ref().map_or(0, |e| blk(e.len() * 8).max(16)))
+            .sum();
+        let map = self.map.capacity() * 13;
+        let fp_entries: usize = self
+            .footprint
+            .values()
+            .map(|v| blk(v.capacity() * std::mem::size_of::<Fp>()))
+            .sum();
+        let fp_table = self.footprint.capacity() * 33;
+        let page_hash = self.page_hash.capacity() * 17;
+        let lists: usize = self
+            .lists
+            .values()
+            .map(|l| l.addrs.capacity() * 8 + l.slots.capacity() * 4)
+            .sum();
+        let history = self.history.capacity() * 17;
+        serde_json::json!({
+            "node_bytes": std::mem::size_of::<Node>(), "fp_bytes": std::mem::size_of::<Fp>(),
+            "nodes": self.nodes.len(), "live": self.live,
+            "fp_entries": self.footprint.values().map(|v| v.len()).sum::<usize>(),
+            "fp_pages": self.footprint.len(),
+            "with_ewords": self.nodes.iter().filter(|n| n.ewords.is_some()).count(),
+            "mib": {"nodes": mb(nodes), "edges": mb(edges), "ewords": mb(ewords), "addr_map": mb(map),
+                    "fp_entries": mb(fp_entries), "fp_table": mb(fp_table), "page_hash": mb(page_hash),
+                    "lists": mb(lists), "history": mb(history),
+                    "total": mb(nodes + edges + ewords + map + fp_entries + fp_table + page_hash + lists + history)},
+        })
+    }
+
     pub fn heap_bytes(&self) -> u64 {
         let nodes = self.nodes.capacity() * std::mem::size_of::<Node>();
         let edges: usize = self.nodes.iter().map(|n| n.edges.len() * 4).sum();

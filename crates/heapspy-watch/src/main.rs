@@ -27,7 +27,20 @@ mod source;
 #[cfg(target_os = "linux")]
 mod watch;
 
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[global_allocator]
+static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 fn main() {
+    // Freed memory goes back to the system at once (the default waits,
+    // which kept the full walk's temporaries resident for seconds).
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: sets an allocator option; no allocation depends on it.
+    unsafe {
+        // `mi_option_purge_delay` (15 in mimalloc.h, v2 and v3), which
+        // the bindings do not name.
+        libmimalloc_sys::mi_option_set(15, 0);
+    }
     #[cfg(target_os = "linux")]
     if let Err(e) = watch::main() {
         eprintln!("heapspy-watch: {e:#}");

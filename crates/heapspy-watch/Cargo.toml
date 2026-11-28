@@ -24,5 +24,13 @@ libc.workspace = true
 # `--features profile`.
 pprof = { version = "0.14", optional = true, default-features = false, features = ["flamegraph"] }
 
+[target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
+# glibc's allocator kept ~1.1 GiB of freed memory it could not return after
+# the full walk (long-lived edge lists scattered among parse temporaries);
+# an allocator with per-size pages gives it back. Only with glibc: it is
+# built from C, and a musl build would need a musl C compiler.
+mimalloc = { version = "0.1", default-features = false }
+libmimalloc-sys = { version = "0.1", default-features = false, features = ["extended"] }
+
 [features]
 profile = ["dep:pprof"]

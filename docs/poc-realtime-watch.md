@@ -640,6 +640,55 @@ Still open:
 - The one out-of-memory kill was not reproduced in eleven further runs of
   that scenario and is not explained with certainty.
 
+### 8. The watcher's memory
+
+Measured with the watcher's own accounting (`"memory"` in the summary:
+resident memory at four points, and the graph's parts). 1 GiB target,
+13.6M objects, cold heap, 3 workers; raw data in `poc-results/7-memory/`.
+
+| | before | after |
+|---|---:|---:|
+| peak (end of the full walk) | 5.7 GiB | 4.8 GiB |
+| right after the full walk | 3.7 GiB | 2.4 GiB |
+| steady, with a dominator result held | 4.3 GiB | 3.05 GiB |
+| steady on the hot heap (holds the round's ~800 MiB of pages) | 5.8 GiB | 3.95 GiB |
+| graph and page index alone | 2.33 GiB | 1.96 GiB |
+
+Where the "before" memory was: the graph 2.3 GiB; 1.0–1.5 GiB of freed
+memory glibc's allocator could not return (millions of long-lived edge
+lists scattered among the walk's temporaries); ~0.5 GiB of dominator
+results; the rest per-thread page caches and walker state. What changed:
+
+- **An allocator with per-size pages** (mimalloc, purging at once) for the
+  watcher binary: the freed memory goes back. It costs the full walk
+  time: 45–49 s against 30–35 s.
+- **No spare capacity**: the node array and the page index were grown by
+  doubling (a quarter and a half of them unused); they are trimmed after
+  the walk and the node array then grows by an eighth.
+- **The walk links edges in chunks**: planning the edges of all 13.6M
+  objects at once was the peak.
+- Per-thread page caches capped at 32 MiB (were 128).
+
+The graph's 1.96 GiB, by part: nodes 1,164 MiB (80 bytes each), edge
+word addresses 242, page index entries 190 (6.1M × 32 bytes), address
+map 182, edge lists 163, the rest ~20. That is ~145 bytes per object,
+and the target's heap is ~76 bytes per object: **the watcher cannot fit
+in less than the heap size on a heap of small objects**. Its memory
+follows the number of objects, not their bytes, so a heap of large
+strings or arrays would be watched for a fraction of its size; that was
+not measured. What would cut further here, estimated, not done:
+
+- edge lists and edge word addresses in two shared arrays instead of a
+  heap block per object, edge words as 16-bit offsets: nodes ~48 bytes,
+  about −0.8 GiB;
+- dominator results without the address copy and with 32-bit sizes where
+  they fit: about −0.2 GiB, and nothing held when dominators are off;
+- the walk's deferred edge lists in one flat array: about −0.4 GiB of
+  peak.
+
+With those the steady state would be around 1.5–2 GiB for this 1 GiB
+heap, and the peak around 3.5.
+
 ## How the optimization rounds went
 
 Profiling inside the sandbox: `perf` is not installed and
@@ -827,8 +876,9 @@ object-level deltas (item 2) or interpreter logs (item 6) change that.
   faults/s in the target and 10–20% of its throughput at ~1 s rounds,
   ~300k faults/s and 25–30% at 0.5 s.
   Slower rounds (or a larger `--interval`) trade freshness for that.
-- **Memory.** The graph keeps roughly 100 bytes per object plus the
-  footprint index; the full walk peaks well above that. Slots of freed
-  objects are not reused.
+- **Memory.** About 145 bytes per object for the graph and its index,
+  3–4 GiB resident for a 1 GiB heap of small objects and 4.8 GiB at the
+  peak of the full walk (results section 8). Slots of freed objects are
+  not reused.
 - **Workload.** One synthetic workload; real programs differ in how much of
   the heap they touch per second, which is what decides the cost.

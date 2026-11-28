@@ -104,6 +104,30 @@ fn rusage() -> (f64, u64) {
     (t(r.ru_utime) + t(r.ru_stime), r.ru_maxrss as u64 * 1024)
 }
 
+/// Return freed memory to the system: after the full walk the allocator
+/// holds over a gigabyte of it (parse results, read logs), and it does not
+/// give it back on its own.
+fn trim() {
+    #[cfg(target_env = "gnu")]
+    // SAFETY: only releases free memory.
+    unsafe {
+        libmimalloc_sys::mi_collect(true);
+    }
+}
+
+/// Resident memory now, in MiB.
+fn memory_now() -> serde_json::Value {
+    let statm = std::fs::read_to_string("/proc/self/statm").unwrap_or_default();
+    let rss = statm
+        .split_whitespace()
+        .nth(1)
+        .and_then(|v| v.parse::<f64>().ok())
+        .unwrap_or(0.0)
+        * 4096.0
+        / 1048576.0;
+    json!({"rss": rss.round()})
+}
+
 /// `minflt` and `utime+stime` (clock ticks) of the target, all threads.
 fn target_stat(pid: u32) -> (u64, u64) {
     let s = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
@@ -260,11 +284,16 @@ fn run(
     g.long_offsets = offs.as_ref().map(|o| (o.long_tag, o.long_digits));
     g.str_offsets = offs.as_ref().map(|o| (o.str_length, o.str_state));
     g.unwatch_leaves();
+    g.compact();
+    trim();
+    let mem_walk = memory_now();
     let walk = t0.elapsed();
     let walk_bytes = src.bytes.load(Ordering::Relaxed) - b0;
     let t0 = Instant::now();
     let mut d = dom::compute(&g);
     g.dom_reset();
+    trim();
+    let mem_dom = memory_now();
     let dom_ms = t0.elapsed().as_secs_f64() * 1e3;
     let edges = g.edge_count();
     eprintln!(
@@ -372,6 +401,7 @@ fn run(
         if job.as_ref().is_some_and(|j| j.is_finished()) {
             let (res, solve_ms) = job.take().unwrap().join().expect("dominator thread");
             d = res;
+            trim();
             rec.ms.dominators_solve_ms = Some(solve_ms);
             dom_times.push(solve_ms);
             if want_frames {
@@ -422,6 +452,9 @@ fn run(
         let (cpu, rss) = rusage();
         rec.watcher_cpu_s = cpu - start_cpu;
         rec.watcher_maxrss_mb = rss as f64 / 1048576.0;
+        if g.round % 64 == 0 {
+            trim();
+        }
         // Walks every node: only now and then (it was most of the CPU).
         if g.round % 256 == 1 {
             graph_mb = g.heap_bytes() as f64 / 1048576.0;
@@ -488,6 +521,7 @@ fn run(
         f.flush()?;
     }
 
+    let mem_rounds = memory_now();
     // The tree in hand must be the one the touched slots are relative to.
     if let Some(j) = job.take() {
         d = j.join().expect("dominator thread").0;
@@ -532,6 +566,8 @@ fn run(
         "dominators_ms": dom_times,
         "dominators_end": {"prepare_ms": prep_ms, "total_ms": dom_end_ms, "objects": g.live},
         "dominators_update_end": inc_check,
+        "memory": {"after_walk": mem_walk, "after_first_dominators": mem_dom, "after_rounds": mem_rounds,
+                   "end": memory_now(), "graph": g.memory()},
         "per_round": summarize(&rounds),
         "verify": verify,
     });
