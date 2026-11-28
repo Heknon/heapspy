@@ -30,7 +30,10 @@
 //! need to read Python stacks of a running target ([`frames::FrameOffsets`]),
 //! with reference readers that work on any [`MemorySource`].
 
-use heapspy_snapshot::{PythonVersion, SnapshotWriter};
+use heapspy_snapshot::{
+    ObjectFlags, PythonVersion, RootKind, SnapshotInfo, SnapshotWriter, SourceInfo, TypeId,
+    FORMAT_VERSION,
+};
 
 use crate::dump::DumpOptions;
 use crate::error::{Error, Result};
@@ -248,4 +251,159 @@ pub fn walk(
     let cached = pagecache::PageCache::new(src);
     let stats = walker::Walker::new(&cached, o, opts, out).run(rt.runtime_addr)?;
     Ok(stats)
+}
+
+/// One object as a dump would record it, from [`Session::parse`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParsedObject {
+    pub addr: u64,
+    pub type_id: TypeId,
+    pub shallow_size: u64,
+    pub flags: ObjectFlags,
+    pub refcount: Option<u64>,
+    /// Edge targets, in the order a dump lists them.
+    pub edges: Vec<u64>,
+}
+
+/// A walker kept open across reads of a changing process, for tools that
+/// keep their own object graph up to date (the realtime-watch proof of
+/// concept). It parses exactly the way [`walk`] does, one object at a time,
+/// and leaves the choice of what to read to the caller: it never queues the
+/// objects an object points at. Type and name caches persist for the life
+/// of the session, so type ids are stable; native heap blocks are not
+/// walked. Reads go straight to `src`: put any cache in front of it
+/// yourself, and drop it when the target may have changed.
+pub struct Session<'w, 'a> {
+    w: &'w mut walker::Walker<'a>,
+    runtime: u64,
+}
+
+impl Session<'_, '_> {
+    /// Addresses of all GC-tracked objects (sorted) and whether every GC list
+    /// was walked to its end. Also makes them the session's tracked set.
+    pub fn gc_tracked(&mut self) -> (Vec<u64>, bool) {
+        let (v, complete) = self.w.enumerate_tracked(self.runtime);
+        self.w.set_tracked(v.clone());
+        (v, complete)
+    }
+
+    /// Replace the tracked set (sorted, deduplicated), which only decides
+    /// whether a word is taken for an object without checking its header.
+    pub fn set_tracked(&mut self, sorted: Vec<u64>) {
+        self.w.set_tracked(sorted);
+    }
+
+    pub fn tracked(&self) -> &[u64] {
+        self.w.tracked()
+    }
+
+    /// Note the namespace dict the object at `addr` owns, so that dict's
+    /// keys are labelled as identifiers when it is parsed.
+    pub fn note_namespace(&mut self, addr: u64) -> Result<()> {
+        self.w.note_namespace_of(addr)
+    }
+
+    /// Parse the object at `addr`. An untracked object must pass the checks
+    /// a dump applies to the targets it reaches; `None` if it does not.
+    pub fn parse(&mut self, addr: u64, tracked: bool) -> Result<Option<ParsedObject>> {
+        self.parse_checked(addr, tracked, false)
+    }
+
+    /// [`Session::parse`], and with `check` a tracked object must pass the
+    /// same checks as an untracked one: for an address found through an
+    /// edge rather than on a GC list (a static type is not a heap object,
+    /// however its neighbouring words look).
+    pub fn parse_checked(
+        &mut self,
+        addr: u64,
+        tracked: bool,
+        check: bool,
+    ) -> Result<Option<ParsedObject>> {
+        if !self.w.parse_into_capture(addr, tracked, check)? {
+            return Ok(None);
+        }
+        let c = self.w.take_capture().objects.pop();
+        Ok(c.map(|c| ParsedObject {
+            addr: c.obj.addr,
+            type_id: c.obj.type_id,
+            shallow_size: c.obj.shallow_size,
+            flags: c.obj.flags,
+            refcount: c.obj.refcount,
+            edges: c.edges.into_iter().map(|e| e.target).collect(),
+        }))
+    }
+
+    /// The roots a dump records: `(address, kind, label)`.
+    pub fn roots(&mut self) -> Result<Vec<(u64, RootKind, String)>> {
+        self.w.roots_into_capture(self.runtime)?;
+        Ok(self.w.take_capture().roots)
+    }
+
+    /// The str key under which the dict at `dict` holds `value`, if any.
+    pub fn dict_key_for(&self, dict: u64, value: u64) -> Option<String> {
+        self.w.dict_key_for(dict, value)
+    }
+
+    /// Whether objects of the type at `type_addr` are GC-aware.
+    pub fn is_gc_type(&mut self, type_addr: u64) -> Result<bool> {
+        self.w.is_gc_type(type_addr)
+    }
+
+    /// Display names of all types met so far.
+    pub fn type_names(&self) -> Vec<(TypeId, String)> {
+        self.w.type_names()
+    }
+
+    /// Reads that failed so far.
+    pub fn read_errors(&self) -> u64 {
+        self.w.walk_stats().read_errors
+    }
+
+    /// Drop per-round state a dump would keep for its summary.
+    pub fn end_round(&mut self) {
+        self.w.reset_round();
+    }
+}
+
+/// Open a [`Session`] on `src` and run `f` with it.
+pub fn session<R>(
+    src: &dyn MemorySource,
+    rt: &RuntimeLocation,
+    opts: &DumpOptions,
+    f: impl FnOnce(&mut Session<'_, '_>) -> Result<R>,
+) -> Result<R> {
+    check_supported(rt)?;
+    if src.target().pointer_size != 8 {
+        return Err(Error::Unsupported(format!(
+            "{}-byte pointers (only 64-bit targets are supported)",
+            src.target().pointer_size
+        )));
+    }
+    let o = offsets_for(src, rt)?;
+    let t = src.target();
+    // Only the string and type tables of this writer are used.
+    let mut out = SnapshotWriter::new(SnapshotInfo {
+        format_version: FORMAT_VERSION,
+        python: rt.version,
+        pointer_size: t.pointer_size,
+        target_little_endian: t.little_endian,
+        os: t.os,
+        arch: t.arch,
+        captured_at: 0,
+        source: SourceInfo {
+            kind: opts.source_kind,
+            reference: opts.source_ref.clone(),
+        },
+        contents_captured: opts.capture_contents,
+        truncated: false,
+        free_threaded: rt.free_threaded,
+        debug_build: rt.debug_build,
+    })?;
+    let mut w = walker::Walker::new(src, o, opts, &mut out);
+    w.start_capture();
+    let mut s = Session {
+        w: &mut w,
+        runtime: rt.runtime_addr,
+    };
+    f(&mut s)
 }

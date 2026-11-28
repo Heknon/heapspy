@@ -1,0 +1,21 @@
+[package]
+name = "heapspy-watch"
+description = "Proof of concept: keep a live CPython object graph up to date by re-reading only what changed"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+heapspy-reader.workspace = true
+heapspy-analyzer.workspace = true
+heapspy-snapshot.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true

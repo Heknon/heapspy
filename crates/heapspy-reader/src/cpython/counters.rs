@@ -443,32 +443,10 @@ fn read_allocator(src: &dyn MemorySource, at: u64) -> Option<AllocatorCounters> 
     if max == 0 {
         return Some(out);
     }
-    let table = src.read_vec(arenas, (max * 48) as usize).ok()?;
-    let word = |b: &[u8], o: usize| u64::from_le_bytes(b[o..o + 8].try_into().unwrap());
+    let (pools, live, skipped) = carved_pools(src, arenas, max)?;
+    out.skipped_pools += skipped;
     let half = |b: &[u8], o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap());
     let mut classes = [SizeClass::default(); SIZE_CLASSES];
-    let mut live = 0u64;
-    // (arena slot, pool address) of every carved pool.
-    let mut pools: Vec<(usize, u64)> = Vec::new();
-    for (i, ao) in table.chunks_exact(48).enumerate() {
-        let address = word(ao, 0);
-        if address == 0 {
-            continue;
-        }
-        live += 1;
-        let pool_address = word(ao, 8);
-        let ntotal = u64::from(half(ao, 20));
-        let first = address.next_multiple_of(POOL_SIZE);
-        if pool_address < first
-            || pool_address > address + ARENA_SIZE
-            || ntotal > ARENA_SIZE / POOL_SIZE
-        {
-            out.skipped_pools += 1;
-            continue;
-        }
-        let carved = ((pool_address - first) / POOL_SIZE).min(ntotal);
-        pools.extend((0..carved).map(|p| (i, first + p * POOL_SIZE)));
-    }
     // Every carved pool's header, in as few reads as the source can do.
     let addrs: Vec<u64> = pools.iter().map(|p| p.1).collect();
     let mut headers = vec![0u8; addrs.len() * POOL_HEADER as usize];
@@ -513,6 +491,121 @@ fn read_allocator(src: &dyn MemorySource, at: u64) -> Option<AllocatorCounters> 
     }
     out.size_classes = classes.into_iter().filter(|c| c.blocks > 0).collect();
     Some(out)
+}
+
+/// `(arena slot, pool address)` of every carved pool in the arena array at
+/// `arenas` (`max` slots), the number of live arenas, and how many arenas
+/// were skipped because their fields do not check out.
+fn carved_pools(
+    src: &dyn MemorySource,
+    arenas: u64,
+    max: u64,
+) -> Option<(Vec<(usize, u64)>, u64, u64)> {
+    let table = src.read_vec(arenas, (max * 48) as usize).ok()?;
+    let word = |b: &[u8], o: usize| u64::from_le_bytes(b[o..o + 8].try_into().unwrap());
+    let half = |b: &[u8], o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap());
+    let mut live = 0u64;
+    let mut skipped = 0u64;
+    let mut pools: Vec<(usize, u64)> = Vec::new();
+    for (i, ao) in table.chunks_exact(48).enumerate() {
+        let address = word(ao, 0);
+        if address == 0 {
+            continue;
+        }
+        live += 1;
+        let pool_address = word(ao, 8);
+        let ntotal = u64::from(half(ao, 20));
+        let first = address.next_multiple_of(POOL_SIZE);
+        if pool_address < first
+            || pool_address > address + ARENA_SIZE
+            || ntotal > ARENA_SIZE / POOL_SIZE
+        {
+            skipped += 1;
+            continue;
+        }
+        let carved = ((pool_address - first) / POOL_SIZE).min(ntotal);
+        pools.extend((0..carved).map(|p| (i, first + p * POOL_SIZE)));
+    }
+    Some((pools, live, skipped))
+}
+
+/// The header of one carved pymalloc pool, as [`CounterReader::pools`]
+/// reads it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PoolHeader {
+    pub addr: u64,
+    /// Blocks in use (`ref.count`).
+    pub count: u32,
+    /// Head of the pool's free list.
+    pub freeblock: u64,
+    /// Offset of the next never-used block.
+    pub nextoffset: u32,
+    /// Size class: blocks are `(szidx + 1) * ALIGNMENT` bytes.
+    pub szidx: u32,
+}
+
+impl CounterReader {
+    /// The header of every carved pool of every allocator state, or `None`
+    /// if no state checks out. Pools whose header does not name its own
+    /// arena or has a bad size class are left out.
+    pub fn pools(&self, src: &dyn MemorySource) -> Option<Vec<PoolHeader>> {
+        let l = &self.layout;
+        let mut interps = Vec::new();
+        let mut interp = src
+            .read_ptr(self.runtime_addr + l.rt_interpreters_head)
+            .ok()?;
+        while interp != 0 && interps.len() < MAX_INTERPRETERS && !interps.contains(&interp) {
+            interps.push(interp);
+            interp = src.read_ptr(interp + l.is_next).unwrap_or(0);
+        }
+        let off = self.obmalloc_offset(src, &interps)?;
+        let mut states: Vec<u64> = Vec::new();
+        for &i in &interps {
+            if let Some(s) = self.state_at(src, i, off) {
+                if !states.contains(&s) {
+                    states.push(s);
+                }
+            }
+        }
+        let half = |b: &[u8], o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap());
+        let mut out = Vec::new();
+        for at in states {
+            let mgmt = at + 512;
+            let Ok(arenas) = src.read_ptr(mgmt) else {
+                continue;
+            };
+            let Ok(max) = src.read_u32(mgmt + 8) else {
+                continue;
+            };
+            if u64::from(max) > MAX_ARENAS || max == 0 {
+                continue;
+            }
+            let Some((pools, _, _)) = carved_pools(src, arenas, u64::from(max)) else {
+                continue;
+            };
+            let addrs: Vec<u64> = pools.iter().map(|p| p.1).collect();
+            let mut headers = vec![0u8; addrs.len() * POOL_HEADER as usize];
+            let read = src.read_many(&addrs, POOL_HEADER as usize, &mut headers);
+            for ((&(i, addr), h), ok) in pools
+                .iter()
+                .zip(headers.chunks_exact(POOL_HEADER as usize))
+                .zip(read)
+            {
+                let (arenaindex, szidx) = (half(h, 32) as usize, half(h, 36));
+                if !ok || arenaindex != i || szidx as usize >= SIZE_CLASSES {
+                    continue;
+                }
+                out.push(PoolHeader {
+                    addr,
+                    count: half(h, 0),
+                    freeblock: u64::from_le_bytes(h[8..16].try_into().unwrap()),
+                    nextoffset: half(h, 40),
+                    szidx,
+                });
+            }
+        }
+        Some(out)
+    }
 }
 
 #[cfg(test)]

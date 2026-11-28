@@ -15,7 +15,7 @@
 pub mod allocations;
 mod analysis;
 mod diff;
-mod dominators;
+pub mod dominators;
 pub mod flame;
 mod graph;
 mod locate;

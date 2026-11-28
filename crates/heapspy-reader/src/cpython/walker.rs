@@ -233,6 +233,21 @@ pub(super) struct Walker<'a> {
     /// bytearray's buffer). Already counted in the owner's size, so the
     /// native block holding one is the owner's memory too.
     buffers: Vec<u64>,
+    /// Capture mode (see [`super::Session`]): objects and roots are handed
+    /// back here instead of written, and nothing is queued. `None` in a dump.
+    capture: Option<Capture>,
+}
+
+/// One object as [`Walker::emit`] would write it.
+pub(super) struct Captured {
+    pub obj: ObjectInput,
+    pub edges: Vec<Edge>,
+}
+
+#[derive(Default)]
+pub(super) struct Capture {
+    pub objects: Vec<Captured>,
+    pub roots: Vec<(u64, RootKind, String)>,
 }
 
 /// Words of native heap block contents read in one walk: 2 GiB.
@@ -339,6 +354,7 @@ impl<'a> Walker<'a> {
             native: Vec::new(),
             big_objects: Vec::new(),
             buffers: Vec::new(),
+            capture: None,
             src,
             o,
             opts,
@@ -1884,6 +1900,14 @@ impl<'a> Walker<'a> {
                     extras: ObjectExtras::default(),
                     refcount: None,
                 };
+                if let Some(c) = &mut self.capture {
+                    c.objects.push(Captured {
+                        obj,
+                        edges: Vec::new(),
+                    });
+                    self.stats.objects += 1;
+                    return Ok(());
+                }
                 self.out.add_object(&obj, [])?;
                 self.stats.objects += 1;
                 return Ok(());
@@ -1924,14 +1948,6 @@ impl<'a> Walker<'a> {
         if size > 512 {
             self.big_objects.push((addr, size));
         }
-        for e in &d.edges {
-            if !self.is_tracked(e.target)
-                && !self.is_native_start(e.target)
-                && self.untracked.insert(e.target)
-            {
-                self.queue.push(e.target);
-            }
-        }
         let obj = ObjectInput {
             addr,
             type_id: ti.id,
@@ -1941,6 +1957,22 @@ impl<'a> Walker<'a> {
             refcount,
         };
         self.stats.edges += d.edges.len() as u64;
+        if let Some(c) = &mut self.capture {
+            c.objects.push(Captured {
+                obj,
+                edges: d.edges,
+            });
+            self.stats.objects += 1;
+            return Ok(());
+        }
+        for e in &d.edges {
+            if !self.is_tracked(e.target)
+                && !self.is_native_start(e.target)
+                && self.untracked.insert(e.target)
+            {
+                self.queue.push(e.target);
+            }
+        }
         self.out.add_object(&obj, d.edges.drain(..))?;
         self.stats.objects += 1;
         Ok(())
@@ -1949,40 +1981,43 @@ impl<'a> Walker<'a> {
     /// Emit queued untracked objects (and whatever they reach).
     fn drain(&mut self) -> Result<()> {
         while let Some(a) = self.queue.pop() {
-            // Only objects whose header and type are readable, and not static
-            // type objects (they live in the interpreter image, not the heap).
-            if a % 8 != 0 || a >= USER_ADDRESS_LIMIT {
-                continue;
+            if self.untracked_ok(a)? {
+                self.emit(a, false)?;
             }
-            let Ok(t) = self.ptr(a + 8) else {
-                continue;
-            };
-            let ti = self.type_info(t)?;
-            if ti.id.is_unknown() {
-                continue;
-            }
-            if ti.kind == Kind::Type {
-                let own = self.type_info(a)?;
-                if !own.heap {
-                    continue;
-                }
-            }
-            // An object reached only through untracked edges may be stale
-            // memory with a live-looking header (scanned native memory holds
-            // such words): its own size must make sense, and be readable. A
-            // freed str with a garbage length otherwise counts as terabytes.
-            // An object in the heap must also end in the heap mapping it
-            // starts in, not run past it into whatever happens to follow.
-            let size = self.base_size(a, &ti);
-            if size > MAX_OBJECT_BYTES
-                || (self.in_heap(a) && !self.heap_extent(a, size.max(1)))
-                || self.src.read_u8(a + size.max(1) - 1).is_err()
-            {
-                continue;
-            }
-            self.emit(a, false)?;
         }
         Ok(())
+    }
+
+    /// Whether the edge target `a` is worth emitting as an untracked object.
+    fn untracked_ok(&mut self, a: u64) -> Result<bool> {
+        // Only objects whose header and type are readable, and not static
+        // type objects (they live in the interpreter image, not the heap).
+        if a % 8 != 0 || a >= USER_ADDRESS_LIMIT {
+            return Ok(false);
+        }
+        let Ok(t) = self.ptr(a + 8) else {
+            return Ok(false);
+        };
+        let ti = self.type_info(t)?;
+        if ti.id.is_unknown() {
+            return Ok(false);
+        }
+        if ti.kind == Kind::Type {
+            let own = self.type_info(a)?;
+            if !own.heap {
+                return Ok(false);
+            }
+        }
+        // An object reached only through untracked edges may be stale
+        // memory with a live-looking header (scanned native memory holds
+        // such words): its own size must make sense, and be readable. A
+        // freed str with a garbage length otherwise counts as terabytes.
+        // An object in the heap must also end in the heap mapping it
+        // starts in, not run past it into whatever happens to follow.
+        let size = self.base_size(a, &ti);
+        Ok(!(size > MAX_OBJECT_BYTES
+            || (self.in_heap(a) && !self.heap_extent(a, size.max(1)))
+            || self.src.read_u8(a + size.max(1) - 1).is_err()))
     }
 
     // ---- enumeration ---------------------------------------------------------
@@ -2023,25 +2058,34 @@ impl<'a> Walker<'a> {
     /// Record which dicts are namespaces (module, type, instance, function
     /// `__dict__`s), before any dict is emitted.
     fn find_namespaces(&mut self) -> Result<()> {
-        let o = self.o.clone();
         for i in 0..self.tracked.len() {
             let a = self.tracked[i];
-            let Ok(t) = self.ptr(a + 8) else { continue };
-            let ti = self.type_info(t)?;
-            let d = match ti.kind {
-                Kind::Module => self.ptr(a + o.md_dict).unwrap_or(0),
-                Kind::Type => self.ptr(a + o.tp_dict).unwrap_or(0),
-                Kind::Function => self.ptr(a + o.func_dict).unwrap_or(0),
-                _ => 0,
-            };
-            if d != 0 {
-                self.namespaces.insert(d);
-            }
-            if ti.heap || ti.flags & TPFLAGS_MANAGED_DICT != 0 || ti.dictoffset > 0 {
-                if let Ok((d, _)) = self.instance_dict(a, &ti) {
-                    if d != 0 {
-                        self.namespaces.insert(d);
-                    }
+            self.note_namespace(a)?;
+        }
+        Ok(())
+    }
+
+    /// Record the namespace dict of the object at `a`, if it has one.
+    fn note_namespace(&mut self, a: u64) -> Result<()> {
+        let o = &self.o;
+        let Ok(t) = self.ptr(a + 8) else {
+            return Ok(());
+        };
+        let (md, td, fd) = (o.md_dict, o.tp_dict, o.func_dict);
+        let ti = self.type_info(t)?;
+        let d = match ti.kind {
+            Kind::Module => self.ptr(a + md).unwrap_or(0),
+            Kind::Type => self.ptr(a + td).unwrap_or(0),
+            Kind::Function => self.ptr(a + fd).unwrap_or(0),
+            _ => 0,
+        };
+        if d != 0 {
+            self.namespaces.insert(d);
+        }
+        if ti.heap || ti.flags & TPFLAGS_MANAGED_DICT != 0 || ti.dictoffset > 0 {
+            if let Ok((d, _)) = self.instance_dict(a, &ti) {
+                if d != 0 {
+                    self.namespaces.insert(d);
                 }
             }
         }
@@ -2411,6 +2455,11 @@ impl<'a> Walker<'a> {
         if addr == 0 {
             return Ok(());
         }
+        if let Some(c) = &mut self.capture {
+            c.roots.push((addr, kind, label.to_string()));
+            self.stats.roots += 1;
+            return Ok(());
+        }
         let l = self.out.intern(label)?;
         self.out.add_root(addr, kind, l)?;
         self.stats.roots += 1;
@@ -2557,5 +2606,111 @@ impl<'a> Walker<'a> {
             self.root(locals, RootKind::FrameLocal, &format!("{frame} f_locals"))?;
         }
         Ok(())
+    }
+}
+
+/// Capture mode, for [`super::Session`]: the same parsing as a dump, one
+/// object at a time, with the caller deciding what to parse next.
+impl Walker<'_> {
+    pub(super) fn start_capture(&mut self) {
+        self.capture = Some(Capture::default());
+    }
+
+    /// What was captured since the last call; capture mode stays on.
+    pub(super) fn take_capture(&mut self) -> Capture {
+        std::mem::take(self.capture.get_or_insert_with(Capture::default))
+    }
+
+    /// Addresses of every GC-tracked object of every interpreter, sorted, and
+    /// whether every list was walked to its end.
+    pub(super) fn enumerate_tracked(&mut self, runtime: u64) -> (Vec<u64>, bool) {
+        let o = self.o.clone();
+        let limit = self
+            .src
+            .mapped_ranges()
+            .map(|r| r.iter().map(|m| m.size).sum::<u64>() / 32)
+            .unwrap_or(1 << 32)
+            .max(1 << 16);
+        self.tracked.clear();
+        let mut complete = true;
+        for is in self.interpreters(runtime) {
+            for off in o.gc_lists {
+                complete &= self.walk_gc_list(is + o.is_gc + off, limit);
+            }
+        }
+        let mut v = std::mem::take(&mut self.tracked);
+        v.sort_unstable();
+        v.dedup();
+        (v, complete)
+    }
+
+    pub(super) fn set_tracked(&mut self, sorted: Vec<u64>) {
+        self.tracked = sorted;
+    }
+
+    pub(super) fn tracked(&self) -> &[u64] {
+        &self.tracked
+    }
+
+    pub(super) fn note_namespace_of(&mut self, a: u64) -> Result<()> {
+        self.note_namespace(a)
+    }
+
+    /// Parse the object at `addr` into the capture. An untracked object (or
+    /// any, with `check`) is checked the way a dump checks the targets it
+    /// queues; `false` if it does not pass and nothing was captured.
+    pub(super) fn parse_into_capture(
+        &mut self,
+        addr: u64,
+        tracked: bool,
+        check: bool,
+    ) -> Result<bool> {
+        if (check || !tracked) && !self.untracked_ok(addr)? {
+            return Ok(false);
+        }
+        self.emit(addr, tracked)?;
+        Ok(true)
+    }
+
+    pub(super) fn roots_into_capture(&mut self, runtime: u64) -> Result<()> {
+        for is in self.interpreters(runtime) {
+            self.interp_roots(is)?;
+        }
+        Ok(())
+    }
+
+    /// Forget per-walk state that only a dump uses, so a long session does
+    /// not grow without bound.
+    pub(super) fn reset_round(&mut self) {
+        self.out_of_line_left = OUT_OF_LINE_TOTAL;
+        self.pools.clear();
+        self.big_objects.clear();
+        self.buffers.clear();
+        self.untracked.clear();
+        self.queue.clear();
+    }
+
+    /// `(type id, display name)` of every type met so far.
+    pub(super) fn type_names(&self) -> Vec<(TypeId, String)> {
+        self.types
+            .values()
+            .filter(|t| !t.id.is_unknown())
+            .map(|t| (t.id, t.display.clone()))
+            .collect()
+    }
+
+    pub(super) fn walk_stats(&self) -> WalkStats {
+        self.stats
+    }
+
+    /// The key under which dict `d` holds `v`, if it is a str.
+    pub(super) fn dict_key_for(&self, d: u64, v: u64) -> Option<String> {
+        let entries = self.dict_entries(d).ok()?;
+        let (k, _) = entries.into_iter().find(|&(_, x)| x == v)?;
+        self.read_str(k, MAX_NAME).map(|(s, _)| s)
+    }
+
+    pub(super) fn is_gc_type(&mut self, t: u64) -> Result<bool> {
+        Ok(self.type_info(t)?.has_gc())
     }
 }

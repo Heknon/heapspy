@@ -1,0 +1,298 @@
+//! Which memory changed since the last round.
+//!
+//! - `softdirty`: the kernel's soft-dirty bit (`/proc/<pid>/clear_refs`,
+//!   bit 55 of `/proc/<pid>/pagemap`). Needs `CONFIG_MEM_SOFT_DIRTY`; the
+//!   check at start refuses to run without it.
+//! - `pagehash`: read every present heap page each round and compare a hash
+//!   of it with the last round's. Exact about content (a page written back
+//!   to the same bytes, such as a refcount taken and dropped, is not seen),
+//!   at the price of reading the whole heap every round.
+//! - `pooldiff`: diff pymalloc pool headers (blocks in use, free-list head,
+//!   next unused offset) to find pools with allocation activity, and re-read
+//!   every container in the graph each round.
+
+use std::fs::File;
+use std::io::Write;
+use std::os::unix::fs::FileExt;
+
+use anyhow::{bail, Context, Result};
+use heapspy_reader::cpython::counters::CounterReader;
+
+use crate::graph::{FastMap, FastSet};
+use crate::source::{Tracer, PAGE};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum, serde::Serialize)]
+pub enum Detect {
+    Softdirty,
+    Pagehash,
+    Pooldiff,
+}
+
+/// Writable, anonymous, non-executable mappings: where the heap is.
+pub fn heap_ranges(pid: u32) -> Result<Vec<(u64, u64)>> {
+    let maps = std::fs::read_to_string(format!("/proc/{pid}/maps"))?;
+    let mut out = Vec::new();
+    for line in maps.lines() {
+        let mut f = line.split_whitespace();
+        let (Some(range), Some(perms)) = (f.next(), f.next()) else {
+            continue;
+        };
+        let path = f.nth(3).unwrap_or("");
+        let p = perms.as_bytes();
+        if p.len() < 3 || p[0] != b'r' || p[1] != b'w' || p[2] == b'x' {
+            continue;
+        }
+        if !(path.is_empty() || path == "[heap]") {
+            continue;
+        }
+        let Some((a, b)) = range.split_once('-') else {
+            continue;
+        };
+        out.push((u64::from_str_radix(a, 16)?, u64::from_str_radix(b, 16)?));
+    }
+    Ok(out)
+}
+
+/// `pagemap` entries for `start..end`.
+fn pagemap(f: &File, start: u64, end: u64, buf: &mut Vec<u64>) -> Result<()> {
+    let n = ((end - start) / PAGE) as usize;
+    let mut bytes = vec![0u8; n * 8];
+    f.read_exact_at(&mut bytes, start / PAGE * 8)
+        .context("reading pagemap")?;
+    buf.clear();
+    buf.extend(
+        bytes
+            .chunks_exact(8)
+            .map(|c| u64::from_le_bytes(c.try_into().unwrap())),
+    );
+    Ok(())
+}
+
+const PRESENT: u64 = 1 << 63;
+const SWAPPED: u64 = 1 << 62;
+const SOFT_DIRTY: u64 = 1 << 55;
+
+/// 4-lane multiply-add hash over a page; memory bound on any modern core.
+fn page_hash(p: &[u8]) -> u64 {
+    let mut h = [
+        0x9e37_79b9_7f4a_7c15u64,
+        0xc2b2_ae3d_27d4_eb4f,
+        0x1656_67b1_9e37_79f9,
+        0x27d4_eb2f_1656_67c5,
+    ];
+    for c in p.chunks_exact(32) {
+        for (l, w) in h.iter_mut().zip(c.chunks_exact(8)) {
+            let v = u64::from_le_bytes(w.try_into().unwrap());
+            *l = (*l ^ v).wrapping_mul(0x0000_0100_0000_01b3).rotate_left(29);
+        }
+    }
+    h[0] ^ h[1].rotate_left(17) ^ h[2].rotate_left(31) ^ h[3].rotate_left(47)
+}
+
+#[derive(Clone, Copy, Debug, Default, serde::Serialize)]
+pub struct DetectStats {
+    /// Present pages in the heap mappings.
+    pub heap_pages: u64,
+    /// Pages found changed (soft-dirty or content).
+    pub dirty_pages: u64,
+    pub pools: u64,
+    pub pools_changed: u64,
+    pub ms: f64,
+}
+
+pub struct Detector {
+    pub kind: Detect,
+    pid: u32,
+    pagemap: File,
+    hashes: FastMap<u64, u64>,
+    pools: FastMap<u64, (u32, u64, u32)>,
+    counters: Option<CounterReader>,
+    buf: Vec<u64>,
+    /// Heap mappings seen last round.
+    ranges: Vec<(u64, u64)>,
+}
+
+/// Pages of `old` ranges that no range of `new` covers: memory unmapped
+/// since (pymalloc returns empty arenas to the OS).
+fn removed_pages(old: &[(u64, u64)], new: &[(u64, u64)], out: &mut Vec<u64>) {
+    for &(s, e) in old {
+        let mut p = s;
+        while p < e {
+            let covered = new.iter().any(|&(a, b)| a <= p && p < b);
+            if !covered {
+                out.push(p / PAGE);
+            }
+            p += PAGE;
+        }
+    }
+}
+
+pub struct Changes {
+    pub dirty_pages: Vec<u64>,
+    /// Pools (16 KiB-aligned addresses) whose header changed.
+    pub pools: FastSet<u64>,
+    pub stats: DetectStats,
+}
+
+impl Detector {
+    pub fn new(kind: Detect, pid: u32, counters: Option<CounterReader>) -> Result<Detector> {
+        let pagemap = File::open(format!("/proc/{pid}/pagemap")).context("open pagemap")?;
+        Ok(Detector {
+            kind,
+            pid,
+            pagemap,
+            hashes: FastMap::default(),
+            pools: FastMap::default(),
+            counters,
+            buf: Vec::new(),
+            ranges: Vec::new(),
+        })
+    }
+
+    fn clear_refs(&self) -> Result<()> {
+        File::options()
+            .write(true)
+            .open(format!("/proc/{}/clear_refs", self.pid))?
+            .write_all(b"4")
+            .context("writing clear_refs")?;
+        Ok(())
+    }
+
+    /// Present heap pages and, among them, soft-dirty ones.
+    fn scan_pagemap(&mut self) -> Result<(u64, Vec<u64>)> {
+        let mut present = 0;
+        let mut dirty = Vec::new();
+        for (s, e) in heap_ranges(self.pid)? {
+            pagemap(&self.pagemap, s, e, &mut self.buf)?;
+            for (i, &ent) in self.buf.iter().enumerate() {
+                if ent & (PRESENT | SWAPPED) != 0 {
+                    present += 1;
+                    if ent & SOFT_DIRTY != 0 {
+                        dirty.push(s / PAGE + i as u64);
+                    }
+                }
+            }
+        }
+        Ok((present, dirty))
+    }
+
+    /// Prepare before the full walk, so changes during it are seen by the
+    /// first round.
+    pub fn start(&mut self, src: &Tracer, rt_src: &dyn heapspy_reader::MemorySource) -> Result<()> {
+        match self.kind {
+            Detect::Softdirty => {
+                let (present, dirty) = self.scan_pagemap()?;
+                // Pages never cleared are all soft-dirty; none means the
+                // kernel does not track the bit.
+                if present > 0 && dirty.is_empty() {
+                    bail!(
+                        "soft-dirty tracking is not available: none of {present} present heap \
+                         pages has bit 55 set (kernel built without CONFIG_MEM_SOFT_DIRTY?)"
+                    );
+                }
+                self.clear_refs()?;
+            }
+            Detect::Pagehash => {
+                self.changes(src, rt_src)?;
+            }
+            Detect::Pooldiff => {
+                self.changes(src, rt_src)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn changes(
+        &mut self,
+        src: &Tracer,
+        rt_src: &dyn heapspy_reader::MemorySource,
+    ) -> Result<Changes> {
+        let t = std::time::Instant::now();
+        let mut st = DetectStats::default();
+        let mut dirty_pages = Vec::new();
+        let mut pools = FastSet::default();
+        let ranges = heap_ranges(self.pid)?;
+        if !self.ranges.is_empty() && self.kind != Detect::Pagehash {
+            removed_pages(&self.ranges, &ranges, &mut dirty_pages);
+        }
+        self.ranges = ranges;
+        match self.kind {
+            Detect::Softdirty => {
+                let (present, dirty) = self.scan_pagemap()?;
+                self.clear_refs()?;
+                st.heap_pages = present;
+                dirty_pages.extend(dirty);
+            }
+            Detect::Pagehash => {
+                let mut chunk = vec![0u8; (256 * PAGE) as usize];
+                let mut next = FastMap::default();
+                next.reserve(self.hashes.len());
+                for (s, e) in heap_ranges(self.pid)? {
+                    pagemap(&self.pagemap, s, e, &mut self.buf)?;
+                    let ents = std::mem::take(&mut self.buf);
+                    // Runs of present pages, read up to 1 MiB at a time.
+                    let mut i = 0;
+                    while i < ents.len() {
+                        if ents[i] & PRESENT == 0 {
+                            i += 1;
+                            continue;
+                        }
+                        let mut j = i;
+                        while j < ents.len() && j - i < 256 && ents[j] & PRESENT != 0 {
+                            j += 1;
+                        }
+                        let base = s + i as u64 * PAGE;
+                        let buf = &mut chunk[..(j - i) * PAGE as usize];
+                        if src.direct(base, buf).is_ok() {
+                            for (k, pg) in buf.chunks_exact(PAGE as usize).enumerate() {
+                                let page = base / PAGE + k as u64;
+                                let h = page_hash(pg);
+                                st.heap_pages += 1;
+                                // Not put in the read cache: the parse that
+                                // follows should see the page as it is then,
+                                // not as it was during the scan.
+                                if self.hashes.get(&page) != Some(&h) {
+                                    dirty_pages.push(page);
+                                }
+                                next.insert(page, h);
+                            }
+                        }
+                        i = j;
+                    }
+                    self.buf = ents;
+                }
+                // Pages gone since last round (unmapped, or dropped by
+                // the allocator) changed too: what was in them is gone.
+                dirty_pages.extend(self.hashes.keys().filter(|p| !next.contains_key(p)));
+                self.hashes = next;
+            }
+            Detect::Pooldiff => {
+                let (present, _) = self.scan_pagemap()?;
+                st.heap_pages = present;
+                let c = self
+                    .counters
+                    .as_ref()
+                    .context("pooldiff needs pymalloc's state")?;
+                let headers = c.pools(rt_src).context("reading pool headers")?;
+                let mut next = FastMap::default();
+                for h in headers {
+                    let v = (h.count, h.freeblock, h.nextoffset);
+                    if self.pools.get(&h.addr) != Some(&v) {
+                        pools.insert(h.addr);
+                    }
+                    next.insert(h.addr, v);
+                }
+                st.pools = next.len() as u64;
+                st.pools_changed = pools.len() as u64;
+                self.pools = next;
+            }
+        }
+        st.dirty_pages = dirty_pages.len() as u64;
+        st.ms = t.elapsed().as_secs_f64() * 1e3;
+        Ok(Changes {
+            dirty_pages,
+            pools,
+            stats: st,
+        })
+    }
+}

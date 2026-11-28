@@ -1,0 +1,625 @@
+//! The watcher's object graph: one full walk, then patches.
+//!
+//! Nodes live in a slab (`nodes`) addressed by `u32` slot; freed slots are
+//! reused. Edges point at slots. Each node counts its in-graph referrers,
+//! so an untracked object nothing points at any more can be dropped: a
+//! dump only emits untracked objects it reaches. Tracked objects stay until
+//! a re-read finds their memory freed, as a dump lists every object on the
+//! GC lists whether or not anything reaches it.
+//!
+//! `footprint` maps a page to the slots whose last parse read it: when the
+//! page changes, those objects are read again.
+
+use std::collections::{HashMap, HashSet};
+use std::hash::{BuildHasherDefault, Hasher};
+
+use heapspy_reader::cpython::{ParsedObject, Session};
+use heapspy_reader::{MemorySource, MemorySourceExt};
+use heapspy_snapshot::{ObjectFlags, RootKind, TypeId};
+
+use crate::source::{Tracer, PAGE};
+
+pub const NONE: u32 = u32::MAX;
+
+/// Multiplicative hash for address keys; SipHash dominates otherwise.
+#[derive(Default)]
+pub struct AddrHasher(u64);
+
+impl Hasher for AddrHasher {
+    fn finish(&self) -> u64 {
+        let h = self.0;
+        (h ^ (h >> 32)).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ (h >> 29)
+    }
+    fn write(&mut self, b: &[u8]) {
+        for &x in b {
+            self.0 = (self.0 ^ x as u64).wrapping_mul(0x100_0000_01b3);
+        }
+    }
+    fn write_u64(&mut self, v: u64) {
+        self.0 = (self.0.rotate_left(23) ^ v).wrapping_mul(0xff51_afd7_ed55_8ccd);
+    }
+    fn write_u32(&mut self, v: u32) {
+        self.write_u64(v as u64);
+    }
+}
+
+pub type FastMap<K, V> = HashMap<K, V, BuildHasherDefault<AddrHasher>>;
+pub type FastSet<K> = HashSet<K, BuildHasherDefault<AddrHasher>>;
+
+#[derive(Clone, Debug)]
+pub struct Node {
+    pub addr: u64,
+    pub type_addr: u64,
+    pub size: u64,
+    pub type_id: TypeId,
+    pub edges: Box<[u32]>,
+    pub indeg: u32,
+    pub tracked: bool,
+    /// Its type is GC-aware (a container), tracked or not.
+    pub gc: bool,
+    pub live: bool,
+    /// Last round this node was queued for a re-read.
+    pub stamp: u32,
+}
+
+/// What one patch changed.
+#[derive(Clone, Copy, Debug, Default, serde::Serialize)]
+pub struct PatchStats {
+    pub candidates: u64,
+    pub reparsed: u64,
+    pub changed: u64,
+    pub added: u64,
+    pub freed: u64,
+    pub dropped_unreachable: u64,
+    pub added_bytes: u64,
+    pub freed_bytes: u64,
+    pub edges_added: u64,
+    pub edges_removed: u64,
+    pub not_objects: u64,
+    /// Reads that looked torn and were kept for the next round.
+    pub torn: u64,
+}
+
+/// Per-round activity, by slot, for the video frames.
+#[derive(Default)]
+pub struct Activity {
+    pub reparsed: Vec<u32>,
+    pub changed: Vec<u32>,
+    /// (new slot, slot of the object whose edge led to it, or NONE for a root)
+    pub added: Vec<(u32, u32)>,
+    /// (slot it had, size)
+    pub freed: Vec<(u32, u64)>,
+}
+
+#[derive(Default)]
+pub struct Graph {
+    pub nodes: Vec<Node>,
+    pub map: FastMap<u64, u32>,
+    /// Freed slots (never reused).
+    pub dead: u64,
+    pub roots: Vec<(u32, RootKind, String)>,
+    root_set: FastSet<u32>,
+    pub footprint: FastMap<u64, Vec<u32>>,
+    pub live: u64,
+    pub round: u32,
+    pub type_names: FastMap<u32, String>,
+    /// Slots whose in-degree dropped to 0 since the last sweep.
+    pending: Vec<u32>,
+    /// Slots whose last read looked torn, re-read next round.
+    retry: Vec<u32>,
+    /// Edge targets that did not parse, and how often: their referrer is
+    /// read again next round (the target may have been half-built), twice
+    /// at most.
+    failed: FastMap<u64, u8>,
+}
+
+/// A type name a real type has: printable, not empty, not all digits.
+fn sane_type_name(n: &str) -> bool {
+    !n.is_empty()
+        && n.len() < 200
+        && n.chars().all(|c| c.is_ascii_graphic())
+        && !n.chars().all(|c| c.is_ascii_digit())
+}
+
+/// Larger than any object these workloads make: a size like this is a
+/// field read while the target was changing it.
+const TORN_SIZE: u64 = 1 << 30;
+
+/// Whether a parse of a running target should not be trusted yet.
+fn torn(p: &ParsedObject) -> bool {
+    p.shallow_size > TORN_SIZE || p.flags.0 & ObjectFlags::PARTIAL.0 != 0
+}
+
+/// Pages an object's parse depends on: reads of its own memory (from just
+/// before it, where the GC header is, to 512 bytes in) and every read of 24
+/// bytes or more (item arrays, dict tables). Short reads elsewhere are
+/// checks of other objects' headers (a key's type, an edge target's
+/// refcount), which belong to those objects.
+fn footprint_pages(addr: u64, log: &[(u64, u32)], out: &mut Vec<u64>) {
+    out.clear();
+    for &(s, len) in log {
+        let own = s >= addr.saturating_sub(48) && s < addr.saturating_add(512);
+        if !own && len < 24 {
+            continue;
+        }
+        let last = s.saturating_add(len as u64 - 1);
+        let mut p = s / PAGE;
+        while p <= last / PAGE {
+            out.push(p);
+            p += 1;
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+}
+
+/// Whether the object at `addr` with recorded type `type_addr` still looks
+/// live: a sane refcount and the same type. A freed object has a zero
+/// count (GC objects) or a free-list link in that word (others).
+pub fn still_live(src: &dyn MemorySource, addr: u64, type_addr: u64) -> bool {
+    let Ok(h) = src.read_vec(addr, 16) else {
+        return false;
+    };
+    let refcnt = u64::from_le_bytes(h[0..8].try_into().unwrap());
+    let t = u64::from_le_bytes(h[8..16].try_into().unwrap());
+    let immortal = (refcnt as u32 as i32) < 0;
+    if t != type_addr {
+        return false;
+    }
+    immortal || (refcnt != 0 && refcnt >> 32 == 0)
+}
+
+/// Whether the object at `addr` is on a GC list now: its type is GC-aware
+/// and `_gc_next` in the header in front of it is set.
+fn gc_state(sess: &mut Session<'_, '_>, src: &dyn MemorySource, addr: u64) -> (bool, bool) {
+    let Ok(t) = src.read_ptr(addr + 8) else {
+        return (false, false);
+    };
+    let gc = sess.is_gc_type(t).unwrap_or(false);
+    let tracked = gc && src.read_ptr(addr - 16).is_ok_and(|n| n != 0);
+    (gc, tracked)
+}
+
+impl Graph {
+    pub fn type_name(&self, id: TypeId) -> &str {
+        self.type_names
+            .get(&id.0)
+            .map(|s| s.as_str())
+            .unwrap_or("?")
+    }
+
+    pub fn refresh_type_names(&mut self, sess: &Session<'_, '_>) {
+        for (id, n) in sess.type_names() {
+            self.type_names.entry(id.0).or_insert(n);
+        }
+    }
+
+    pub fn is_root(&self, slot: u32) -> bool {
+        self.root_set.contains(&slot)
+    }
+
+    fn alloc(&mut self, p: &ParsedObject, type_addr: u64, tracked: bool, gc: bool) -> u32 {
+        let n = Node {
+            addr: p.addr,
+            type_addr,
+            size: p.shallow_size,
+            type_id: p.type_id,
+            edges: Box::new([]),
+            indeg: 0,
+            tracked,
+            gc,
+            live: true,
+            stamp: 0,
+        };
+        // Slots are never reused: a referrer not re-read yet may still hold
+        // an edge to a freed slot, and reuse would point it at a stranger
+        // and corrupt that one's in-degree. Churn is small next to the heap.
+        self.nodes.push(n);
+        let slot = (self.nodes.len() - 1) as u32;
+        self.map.insert(p.addr, slot);
+        self.live += 1;
+        slot
+    }
+
+    fn add_footprint(&mut self, slot: u32, pages: &[u64]) {
+        for &p in pages {
+            let v = self.footprint.entry(p).or_default();
+            if v.last() != Some(&slot) && !v.contains(&slot) {
+                v.push(slot);
+            }
+        }
+    }
+
+    /// One full walk: every GC-tracked object, everything they and the roots
+    /// reach.
+    pub fn full_walk(sess: &mut Session<'_, '_>, src: &Tracer) -> Graph {
+        let mut g = Graph::default();
+        let (tracked, _complete) = sess.gc_tracked();
+        for &a in &tracked {
+            let _ = sess.note_namespace(a);
+        }
+        let roots = sess.roots().unwrap_or_default();
+        let mut queue: Vec<(u64, bool)> = tracked.iter().map(|&a| (a, true)).collect();
+        queue.extend(roots.iter().map(|r| (r.0, false)));
+        let mut parsed: Vec<(u32, Vec<u64>)> = Vec::new();
+        let mut seen: FastSet<u64> = tracked.iter().copied().collect();
+        let mut pages = Vec::new();
+        let mut i = 0;
+        while i < queue.len() {
+            let (a, is_tracked) = queue[i];
+            i += 1;
+            if !is_tracked && !seen.insert(a) {
+                continue;
+            }
+            src.start_log();
+            let r = sess.parse(a, is_tracked);
+            let log = src.take_log();
+            let Ok(Some(p)) = r else { continue };
+            let type_addr = src.read_ptr(a + 8).unwrap_or(0);
+            let gc = sess.is_gc_type(type_addr).unwrap_or(false);
+            let slot = g.alloc(&p, type_addr, is_tracked, gc);
+            if torn(&p) {
+                g.nodes[slot as usize].size = 0;
+                g.retry.push(slot);
+            }
+            footprint_pages(a, &log, &mut pages);
+            g.add_footprint(slot, &pages);
+            for &t in &p.edges {
+                if !seen.contains(&t) {
+                    queue.push((t, false));
+                }
+            }
+            parsed.push((slot, p.edges));
+        }
+        for (slot, edges) in parsed {
+            g.set_edges(slot, &edges, &mut PatchStats::default());
+        }
+        g.set_roots(roots);
+        g.refresh_type_names(sess);
+        sess.end_round();
+        g
+    }
+
+    /// Point `slot` at `targets` (addresses; unknown ones are dropped),
+    /// keeping in-degrees right. Returns whether the edge list changed.
+    fn set_edges(&mut self, slot: u32, targets: &[u64], st: &mut PatchStats) -> bool {
+        let new: Vec<u32> = targets
+            .iter()
+            .filter_map(|t| self.map.get(t).copied())
+            .collect();
+        let old = std::mem::take(&mut self.nodes[slot as usize].edges);
+        if *old == *new {
+            self.nodes[slot as usize].edges = old;
+            return false;
+        }
+        let mut a = old.to_vec();
+        let mut b = new.clone();
+        a.sort_unstable();
+        b.sort_unstable();
+        // Multiset difference, for in-degrees and counts.
+        let (mut i, mut j) = (0, 0);
+        while i < a.len() || j < b.len() {
+            if j == b.len() || (i < a.len() && a[i] < b[j]) {
+                let n = &mut self.nodes[a[i] as usize];
+                n.indeg = n.indeg.saturating_sub(1);
+                if n.indeg == 0 {
+                    self.pending.push(a[i]);
+                }
+                st.edges_removed += 1;
+                i += 1;
+            } else if i == a.len() || b[j] < a[i] {
+                self.nodes[b[j] as usize].indeg += 1;
+                st.edges_added += 1;
+                j += 1;
+            } else {
+                i += 1;
+                j += 1;
+            }
+        }
+        self.nodes[slot as usize].edges = new.into_boxed_slice();
+        true
+    }
+
+    fn set_roots(&mut self, roots: Vec<(u64, RootKind, String)>) {
+        for &s in &self.root_set {
+            if let Some(n) = self.nodes.get_mut(s as usize) {
+                n.indeg = n.indeg.saturating_sub(1);
+                if n.indeg == 0 {
+                    self.pending.push(s);
+                }
+            }
+        }
+        self.root_set.clear();
+        self.roots.clear();
+        for (a, k, l) in roots {
+            if let Some(&s) = self.map.get(&a) {
+                if self.root_set.insert(s) {
+                    self.nodes[s as usize].indeg += 1;
+                }
+                self.roots.push((s, k, l));
+            }
+        }
+    }
+
+    fn remove(&mut self, slot: u32) {
+        let n = &mut self.nodes[slot as usize];
+        if !n.live {
+            return;
+        }
+        n.live = false;
+        let edges = std::mem::take(&mut n.edges);
+        let addr = n.addr;
+        if self.map.get(&addr) == Some(&slot) {
+            self.map.remove(&addr);
+        }
+        for &t in edges.iter() {
+            let m = &mut self.nodes[t as usize];
+            m.indeg = m.indeg.saturating_sub(1);
+            if m.indeg == 0 {
+                self.pending.push(t);
+            }
+        }
+        self.dead += 1;
+        self.live -= 1;
+    }
+
+    /// One incremental round. `dirty_pages` are page numbers whose content
+    /// may have changed; `forced` are slots to re-read regardless.
+    pub fn patch(
+        &mut self,
+        sess: &mut Session<'_, '_>,
+        src: &Tracer,
+        dirty_pages: &[u64],
+        forced: &[u32],
+        act: &mut Activity,
+    ) -> PatchStats {
+        self.round += 1;
+        let round = self.round;
+        let mut st = PatchStats::default();
+        // 1. Candidates: objects whose footprint has a dirty page.
+        let mut cands: Vec<u32> = Vec::new();
+        let push = |g: &mut Graph, s: u32, c: &mut Vec<u32>| {
+            let n = &mut g.nodes[s as usize];
+            if n.live && n.stamp != round {
+                n.stamp = round;
+                c.push(s);
+            }
+        };
+        for p in dirty_pages {
+            if let Some(v) = self.footprint.get(p) {
+                let v = v.clone();
+                for s in v {
+                    push(self, s, &mut cands);
+                }
+            }
+        }
+        for &s in forced {
+            push(self, s, &mut cands);
+        }
+        let retry = std::mem::take(&mut self.retry);
+        for s in retry {
+            push(self, s, &mut cands);
+        }
+        st.candidates = cands.len() as u64;
+
+        // 2. Re-read them. Freed ones go; the rest are parsed again.
+        let mut reparsed: Vec<(u32, Vec<u64>)> = Vec::new();
+        let mut pages = Vec::new();
+        let mut queue: Vec<(u64, u32)> = Vec::new();
+        let mut seen: FastSet<u64> = FastSet::default();
+        for s in cands {
+            let (addr, type_addr, was_tracked, size) = {
+                let n = &self.nodes[s as usize];
+                (n.addr, n.type_addr, n.tracked, n.size)
+            };
+            if !still_live(src, addr, type_addr) {
+                st.freed += 1;
+                st.freed_bytes += size;
+                act.freed.push((s, size));
+                self.remove(s);
+                continue;
+            }
+            let (gc, tracked) = if self.nodes[s as usize].gc {
+                gc_state(sess, src, addr)
+            } else {
+                (false, false)
+            };
+            src.start_log();
+            let r = sess.parse(addr, tracked);
+            let log = src.take_log();
+            let Ok(Some(p)) = r else {
+                st.freed += 1;
+                st.freed_bytes += size;
+                act.freed.push((s, size));
+                self.remove(s);
+                continue;
+            };
+            if torn(&p) {
+                // Keep what we had; look again next round.
+                st.torn += 1;
+                self.retry.push(s);
+                continue;
+            }
+            st.reparsed += 1;
+            act.reparsed.push(s);
+            {
+                let n = &mut self.nodes[s as usize];
+                n.size = p.shallow_size;
+                n.tracked = tracked;
+                n.gc = gc || n.gc;
+                n.type_id = p.type_id;
+            }
+            if was_tracked && !tracked && self.nodes[s as usize].indeg == 0 {
+                self.pending.push(s);
+            }
+            footprint_pages(addr, &log, &mut pages);
+            self.add_footprint(s, &pages);
+            for &t in &p.edges {
+                if !self.map.contains_key(&t) && seen.insert(t) {
+                    queue.push((t, s));
+                }
+            }
+            reparsed.push((s, p.edges));
+        }
+
+        // 3. Roots: frames and thread state change all the time.
+        let roots = sess.roots().unwrap_or_default();
+        for r in &roots {
+            if !self.map.contains_key(&r.0) && seen.insert(r.0) {
+                queue.push((r.0, NONE));
+            }
+        }
+
+        // 4. New objects: anything a re-read object or a root points at that
+        // the graph does not have, and what those point at in turn.
+        let mut added: Vec<(u32, Vec<u64>)> = Vec::new();
+        let mut i = 0;
+        while i < queue.len() {
+            let (a, from) = queue[i];
+            i += 1;
+            let _ = sess.note_namespace(a);
+            let (gc, tracked) = gc_state(sess, src, a);
+            src.start_log();
+            let r = sess.parse_checked(a, tracked, true);
+            let log = src.take_log();
+            // An edge read while its container changed can point anywhere:
+            // the object must look live, with a type that looks like one.
+            let r = r.ok().flatten().filter(|p| {
+                let ta = src.read_ptr(a + 8).unwrap_or(0);
+                still_live(src, a, ta) && {
+                    if !self.type_names.contains_key(&p.type_id.0) {
+                        self.refresh_type_names(sess);
+                    }
+                    sane_type_name(self.type_name(p.type_id))
+                }
+            });
+            let Some(p) = r else {
+                st.not_objects += 1;
+                if self.failed.len() > 1 << 20 {
+                    self.failed.clear();
+                }
+                let n = self.failed.entry(a).or_insert(0);
+                *n += 1;
+                if *n <= 2 && from != NONE {
+                    self.retry.push(from);
+                }
+                continue;
+            };
+            if torn(&p) {
+                if std::env::var_os("HEAPSPY_WATCH_DEBUG").is_some() {
+                    eprintln!(
+                        "torn new {:#x} size {} flags {:#x} from {}",
+                        a,
+                        p.shallow_size,
+                        p.flags.0,
+                        if from == NONE {
+                            0
+                        } else {
+                            self.nodes[from as usize].addr
+                        }
+                    );
+                }
+                // Not added; the referrer is read again next round and
+                // finds it then.
+                st.torn += 1;
+                if from != NONE {
+                    self.retry.push(from);
+                }
+                continue;
+            }
+            let type_addr = src.read_ptr(a + 8).unwrap_or(0);
+            let slot = self.alloc(&p, type_addr, tracked, gc);
+            self.nodes[slot as usize].stamp = round;
+            st.added += 1;
+            st.added_bytes += p.shallow_size;
+            act.added.push((slot, from));
+            footprint_pages(a, &log, &mut pages);
+            self.add_footprint(slot, &pages);
+            for &t in &p.edges {
+                if !self.map.contains_key(&t) && seen.insert(t) {
+                    queue.push((t, slot));
+                }
+            }
+            added.push((slot, p.edges));
+        }
+
+        // 5. Patch edges, then roots, then drop what nothing reaches.
+        for (s, edges) in added {
+            self.set_edges(s, &edges, &mut st);
+        }
+        for (s, edges) in reparsed {
+            if self.nodes[s as usize].live && self.set_edges(s, &edges, &mut st) {
+                st.changed += 1;
+                act.changed.push(s);
+            }
+        }
+        self.set_roots(roots);
+        st.dropped_unreachable = self.sweep();
+        self.refresh_type_names(sess);
+        sess.end_round();
+        st
+    }
+
+    /// Drop untracked, unrooted objects nothing points at any more, and
+    /// what only they held.
+    fn sweep(&mut self) -> u64 {
+        let mut dropped = 0;
+        while let Some(s) = self.pending.pop() {
+            let n = &self.nodes[s as usize];
+            if n.live && n.indeg == 0 && !n.tracked && !self.root_set.contains(&s) {
+                dropped += 1;
+                self.remove(s);
+            }
+        }
+        dropped
+    }
+
+    /// The same over every node, not only those whose in-degree just
+    /// dropped (an object can enter the graph unreferenced).
+    pub fn sweep_all(&mut self) -> u64 {
+        for i in 0..self.nodes.len() {
+            if self.nodes[i].live && self.nodes[i].indeg == 0 {
+                self.pending.push(i as u32);
+            }
+        }
+        self.sweep()
+    }
+
+    /// Slots of every live container (for the pool-diff detector).
+    pub fn containers(&self) -> Vec<u32> {
+        self.nodes
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| n.live && n.gc)
+            .map(|(i, _)| i as u32)
+            .collect()
+    }
+
+    /// Slots of live objects whose memory starts in one of `pools`
+    /// (16 KiB-aligned addresses).
+    pub fn in_pools(&self, pools: &FastSet<u64>) -> Vec<u32> {
+        self.nodes
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| n.live && pools.contains(&(n.addr.saturating_sub(16) & !0x3fff)))
+            .map(|(i, _)| i as u32)
+            .collect()
+    }
+
+    pub fn edge_count(&self) -> u64 {
+        self.nodes
+            .iter()
+            .filter(|n| n.live)
+            .map(|n| n.edges.len() as u64)
+            .sum()
+    }
+
+    /// Approximate memory the graph itself holds, in bytes.
+    pub fn heap_bytes(&self) -> u64 {
+        let nodes = self.nodes.capacity() * std::mem::size_of::<Node>();
+        let edges: usize = self.nodes.iter().map(|n| n.edges.len() * 4).sum();
+        let map = self.map.capacity() * 16;
+        let fp: usize = self.footprint.values().map(|v| v.capacity() * 4 + 32).sum();
+        (nodes + edges + map + fp) as u64
+    }
+}
