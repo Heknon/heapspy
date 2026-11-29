@@ -672,11 +672,16 @@ results; the rest per-thread page caches and walker state. What changed:
 The graph's 1.96 GiB, by part: nodes 1,164 MiB (80 bytes each), edge
 word addresses 242, page index entries 190 (6.1M × 32 bytes), address
 map 182, edge lists 163, the rest ~20. That is ~145 bytes per object,
-and the target's heap is ~76 bytes per object: **the watcher cannot fit
-in less than the heap size on a heap of small objects**. Its memory
-follows the number of objects, not their bytes, so a heap of large
-strings or arrays would be watched for a fraction of its size; that was
-not measured. What would cut further here, estimated, not done:
+and the target's heap is ~76 bytes per object, so **this implementation**
+cannot fit in less than the heap size on a heap of small objects. That is
+a property of the layout, which was chosen for round time, not of the
+problem: 26.6M edges at 4 bytes and ~18 bytes per object (address, type,
+size, edge offset) are ~0.35 GiB, and the page index, change hashes and
+in-degrees a live graph needs on top are ~0.2 GiB more, about half the
+heap. Memory follows the number of objects, not their bytes, so a heap of
+large strings or arrays would be watched for a fraction of its size; that
+was not measured. What would cut the current layout further, estimated,
+not done:
 
 - edge lists and edge word addresses in two shared arrays instead of a
   heap block per object, edge words as 16-bit offsets: nodes ~48 bytes,
